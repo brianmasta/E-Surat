@@ -2149,6 +2149,32 @@ new class extends Component
                 </section>
                 @endif
 
+                @if ($activeSettingsTab === 'hak-akses')
+                    <section class="space-y-4 rounded-lg border border-slate-200 bg-white p-5">
+                        <div class="flex flex-wrap items-start justify-between gap-3">
+                            <div>
+                                <h2 class="text-lg font-bold">Hak Akses</h2>
+                                <p class="text-sm text-slate-600">Lihat hak yang berlaku untuk setiap peran. Untuk mengganti peran akun, buka Pengguna.</p>
+                            </div>
+                            <button type="button" wire:click="setSettingsTab('pengguna')" class="btn btn-outline-secondary">Kelola Pengguna</button>
+                        </div>
+                        <div class="overflow-x-auto">
+                            <table class="table w-full text-left text-sm">
+                                <thead><tr><th scope="col">Peran</th><th scope="col">Akses Surat dan Disposisi</th><th scope="col">Tahap Penerbitan</th></tr></thead>
+                                <tbody>
+                                    <tr><th scope="row">Superadmin</th><td>Semua modul, termasuk Pengaturan dan pengelolaan akun Superadmin.</td><td>Semua tahap sesuai urutan. Tindakan dicatat sebagai Superadmin.</td></tr>
+                                    <tr><th scope="row">Admin Sekretariat</th><td>Mengelola surat, disposisi, monitoring nomor, Register SK, dan akun selain Superadmin.</td><td>Membuat konsep, mengajukan pemeriksaan, dan mencatat nomor, pengiriman, serta arsip.</td></tr>
+                                    <tr><th scope="row">Kepala Bagian</th><td>Melihat surat terkait disposisinya dan konsep yang menunggu paraf. Menindaklanjuti atau meneruskan disposisi yang ditujukan kepadanya.</td><td>Memaraf atau mengembalikan konsep untuk revisi.</td></tr>
+                                    <tr><th scope="row">Pimpinan MRP</th><td>Melihat daftar surat dan membuat disposisi.</td><td>Menyetujui dan mengonfirmasi tanda tangan basah. Untuk SK, konfirmasi dilakukan oleh pimpinan yang dipilih sebagai penandatangan.</td></tr>
+                                    <tr><th scope="row">Sekretaris Pribadi</th><td>Melihat daftar surat dan membuat disposisi melalui halaman pimpinan.</td><td>Tidak ada tindakan penerbitan pada alur baru.</td></tr>
+                                    <tr><th scope="row">Staf Sekretariat</th><td>Melihat daftar surat dan memperbarui status disposisi yang ditujukan kepadanya dari web.</td><td>Tidak ada tindakan penerbitan pada alur baru.</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="text-sm text-slate-600">Ringkasan ini mengikuti alur penerbitan baru dan akses web. Beberapa tindakan di Android masih memiliki aturan akses yang berbeda.</p>
+                    </section>
+                @endif
+
                 @if ($activeSettingsTab === 'audit')
                     <section class="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
                         <h2 class="text-lg font-bold">Audit Trail</h2>

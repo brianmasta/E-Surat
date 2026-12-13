@@ -13,6 +13,15 @@ class WorkspaceAccessTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_access_settings_show_role_permissions_to_admin_only(): void
+    {
+        $this->actingAs(User::where('role', 'Admin Sekretariat')->firstOrFail());
+        $this->get('/?view=pengaturan&tab=hak-akses')->assertOk()
+            ->assertSee('Tahap Penerbitan')->assertSee('Kelola Pengguna')->assertSee('Superadmin');
+        $this->actingAs(User::where('role', 'Staf Sekretariat')->firstOrFail());
+        $this->get('/?view=pengaturan&tab=hak-akses')->assertForbidden();
+    }
+
     public function test_regular_admin_cannot_grant_or_edit_superadmin_access(): void
     {
         $admin = User::where('role', 'Admin Sekretariat')->firstOrFail();

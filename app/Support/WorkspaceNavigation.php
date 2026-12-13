@@ -36,6 +36,7 @@ class WorkspaceNavigation
             'kode-arsip' => 'Kode Arsip',
             'monitoring-nomor' => 'Monitoring Nomor',
             'pengguna' => 'Pengguna',
+            'hak-akses' => 'Hak Akses',
             'disposisi' => 'Penerima Disposisi',
             'android' => 'Android',
             'audit' => 'Audit & Peran',
