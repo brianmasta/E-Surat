@@ -37,6 +37,7 @@ class TaskInbox
         }
 
         return Letter::query()
+            ->visibleTo($user)
             ->with('classification')
             ->where('type', 'Masuk')
             ->where('status', 'Baru')
@@ -73,6 +74,10 @@ class TaskInbox
                 });
                 if (! $user->isSuperadmin()) {
                     $letters->where(fn ($eligible) => $eligible
+                        ->where('letter_approvals.step', '<>', 'Paraf Konsep')
+                        ->orWhereNull('publication')
+                        ->orWhere('publication->reviewer_id', $user->id));
+                    $letters->where(fn ($eligible) => $eligible
                         ->where('letter_approvals.step', '<>', LetterPublication::SIGNATURE_STEP)
                         ->orWhereNull('publication->register')
                         ->orWhere('publication->register', '<>', 'sk')
@@ -92,6 +97,7 @@ class TaskInbox
         }
 
         return Letter::query()
+            ->visibleTo($user)
             ->with('classification')
             ->whereNotNull('due_date')
             ->whereDate('due_date', '<=', today()->addDays(3))

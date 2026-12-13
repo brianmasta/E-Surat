@@ -61,6 +61,7 @@ new class extends Component
     public function incomingLetters()
     {
         return Letter::query()
+            ->visibleTo(auth()->user())
             ->with('classification')
             ->where('type', 'Masuk')
             ->when($this->statusFilter !== 'Semua', function ($query) {
@@ -88,11 +89,12 @@ new class extends Component
 
     public function selectedLetter(): ?Letter
     {
-        return Letter::with('classification', 'dispositions')->find($this->selectedLetterId);
+        return Letter::visibleTo(auth()->user())->with('classification', 'dispositions')->find($this->selectedLetterId);
     }
 
     public function openLetterDetailModal(int $letterId): void
     {
+        Letter::visibleTo(auth()->user())->findOrFail($letterId);
         $this->selectedLetterId = $letterId;
         $this->showDetailModal = true;
     }
@@ -101,7 +103,7 @@ new class extends Component
     {
         abort_unless($this->canDisposeLetters(), 403);
 
-        $letter = Letter::findOrFail($letterId);
+        $letter = Letter::visibleTo(auth()->user())->findOrFail($letterId);
         abort_unless($letter->canReceiveDisposition(), 422);
 
         $this->resetValidation();
@@ -144,7 +146,7 @@ new class extends Component
         ]);
 
         $letter = $validated['selectedLetterId']
-            ? Letter::findOrFail($validated['selectedLetterId'])
+            ? Letter::visibleTo(auth()->user())->findOrFail($validated['selectedLetterId'])
             : null;
 
         if ($letter && ! $letter->canReceiveDisposition()) {
@@ -171,7 +173,7 @@ new class extends Component
             : $user?->name;
 
         if ($this->dispositionScan) {
-            $path = $this->dispositionScan->store('file-disposisi', 'public');
+            $path = \App\Support\DocumentAccess::store($this->dispositionScan, 'file-disposisi', $letter?->nature);
             $scanData = [
                 'input_method' => 'Upload File Disposisi',
                 'input_by_name' => $user?->name,

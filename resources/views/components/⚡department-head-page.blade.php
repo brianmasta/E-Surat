@@ -156,18 +156,12 @@ new class extends Component
 
     public function canActOnDisposition(?Disposition $disposition): bool
     {
-        if (! $disposition) {
-            return false;
-        }
-
-        $user = auth()->user();
-
-        return $user?->isAdmin() || $user?->isLeader() || (($user?->isDepartmentHead() || $user?->isStaff()) && $disposition->recipient_name === $user->name);
+        return \App\Support\DocumentAccess::canActOnDisposition(auth()->user(), $disposition);
     }
 
     public function canForwardDisposition(?Disposition $disposition): bool
     {
-        return ! auth()->user()?->isStaff() && $this->canActOnDisposition($disposition);
+        return \App\Support\DocumentAccess::canForwardDisposition(auth()->user(), $disposition);
     }
 
     public function statusClass(string $status): string

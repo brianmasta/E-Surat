@@ -1,7 +1,11 @@
 <?php
 
 use App\Models\ActivityLog;
+use App\Models\Disposition;
+use App\Models\Letter;
+use App\Models\LetterAttachment;
 use App\Models\User;
+use App\Support\DocumentAccess;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
@@ -33,3 +37,33 @@ Artisan::command('users:promote-superadmin {email}', function (string $email) {
         return 0;
     });
 })->purpose('Memberikan peran Superadmin kepada akun E-Surat yang aktif');
+
+Artisan::command('documents:protect-restricted', function () {
+    $restricted = fn ($query) => $query->whereIn('nature', Letter::RESTRICTED_NATURES);
+    $sources = [
+        [Letter::whereIn('nature', Letter::RESTRICTED_NATURES), 'file_path'],
+        [LetterAttachment::whereHas('letter', $restricted), 'file_path'],
+        [Disposition::whereHas('letter', $restricted), 'scan_path'],
+    ];
+
+    $failed = 0;
+    $moved = 0;
+    foreach ($sources as [$query, $column]) {
+        foreach ($query->whereNotNull($column)->where($column, 'not like', DocumentAccess::PRIVATE_PREFIX.'%')->lazyById() as $record) {
+            $record->refresh();
+            if (DocumentAccess::diskForPath($record->{$column}) === 'local') {
+                continue;
+            }
+            if (DocumentAccess::protectExistingFile($record, $column)) {
+                $moved++;
+            } else {
+                $failed++;
+                $this->warn(class_basename($record).' #'.$record->id.' perlu diperiksa.');
+            }
+        }
+    }
+
+    $this->info("Berkas dipindahkan: $moved. Perlu diperiksa: $failed.");
+
+    return $failed ? 1 : 0;
+})->purpose('Memindahkan berkas surat terbatas dari penyimpanan publik ke privat');

@@ -17,10 +17,10 @@ class DashboardController extends Controller
 
         return response()->json([
             'summary' => [
-                'letters_total' => Letter::count(),
-                'incoming_total' => Letter::where('type', 'Masuk')->count(),
-                'outgoing_total' => Letter::where('type', 'Keluar')->count(),
-                'new_incoming_total' => Letter::where('type', 'Masuk')->where('status', 'Baru')->count(),
+                'letters_total' => Letter::visibleTo($user)->count(),
+                'incoming_total' => Letter::visibleTo($user)->where('type', 'Masuk')->count(),
+                'outgoing_total' => Letter::visibleTo($user)->where('type', 'Keluar')->count(),
+                'new_incoming_total' => Letter::visibleTo($user)->where('type', 'Masuk')->where('status', 'Baru')->count(),
                 'task_total' => TaskInbox::countFor($user),
             ],
             'tasks' => [

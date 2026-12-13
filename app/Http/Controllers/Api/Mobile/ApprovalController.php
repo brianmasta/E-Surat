@@ -20,6 +20,10 @@ class ApprovalController extends Controller
         if ($letter->usesPublicationWorkflow() && ! $letter->classification_code) {
             throw \Illuminate\Validation\ValidationException::withMessages(['classification_code' => 'Isi kode klasifikasi arsip sebelum mengajukan pemeriksaan.']);
         }
+        if ($letter->usesPublicationWorkflow()) {
+            $review = $request->validate(['reviewer_id' => ['nullable', 'integer', 'min:1']]);
+            $letter = LetterPublication::assignReviewer($letter->id, $review['reviewer_id'] ?? null);
+        }
 
         if ($letter->approvals()->count() === 0) {
             foreach ($this->approvalSteps($letter) as $step) {

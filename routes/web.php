@@ -81,63 +81,63 @@ Route::get('/kepala-bagian', function () {
 
 Route::get('/letters/{letter}/document', function (Letter $letter) {
     abort_unless(DocumentAccess::canViewLetter(auth()->user(), $letter), 403);
-    abort_unless($letter->file_path && Storage::disk('public')->exists($letter->file_path), 404);
+    abort_unless($letter->file_path && Storage::disk(DocumentAccess::diskForPath($letter->file_path))->exists($letter->file_path), 404);
 
     ActivityLog::record('document.reviewed', 'Dokumen surat direview: '.$letter->number, $letter);
 
-    return response()->file(Storage::disk('public')->path($letter->file_path));
+    return response()->file(Storage::disk(DocumentAccess::diskForPath($letter->file_path))->path($letter->file_path));
 })->middleware('auth')->name('letters.document.review');
 
 Route::get('/letters/{letter}/document/download', function (Letter $letter) {
     abort_unless(DocumentAccess::canViewLetter(auth()->user(), $letter), 403);
-    abort_unless($letter->file_path && Storage::disk('public')->exists($letter->file_path), 404);
+    abort_unless($letter->file_path && Storage::disk(DocumentAccess::diskForPath($letter->file_path))->exists($letter->file_path), 404);
 
     ActivityLog::record('document.downloaded', 'Dokumen surat didownload: '.$letter->number, $letter);
 
     return response()->download(
-        Storage::disk('public')->path($letter->file_path),
+        Storage::disk(DocumentAccess::diskForPath($letter->file_path))->path($letter->file_path),
         basename($letter->file_path),
     );
 })->middleware('auth')->name('letters.document.download');
 
 Route::get('/letter-attachments/{attachment}/review', function (LetterAttachment $attachment) {
     abort_unless(DocumentAccess::canViewAttachment(auth()->user(), $attachment), 403);
-    abort_unless(Storage::disk('public')->exists($attachment->file_path), 404);
+    abort_unless(Storage::disk(DocumentAccess::diskForPath($attachment->file_path))->exists($attachment->file_path), 404);
 
     ActivityLog::record('attachment.reviewed', 'Lampiran direview: '.$attachment->original_name, $attachment);
 
-    return response()->file(Storage::disk('public')->path($attachment->file_path));
+    return response()->file(Storage::disk(DocumentAccess::diskForPath($attachment->file_path))->path($attachment->file_path));
 })->middleware('auth')->name('letter-attachments.review');
 
 Route::get('/letter-attachments/{attachment}/download', function (LetterAttachment $attachment) {
     abort_unless(DocumentAccess::canViewAttachment(auth()->user(), $attachment), 403);
-    abort_unless(Storage::disk('public')->exists($attachment->file_path), 404);
+    abort_unless(Storage::disk(DocumentAccess::diskForPath($attachment->file_path))->exists($attachment->file_path), 404);
 
     ActivityLog::record('attachment.downloaded', 'Lampiran didownload: '.$attachment->original_name, $attachment);
 
     return response()->download(
-        Storage::disk('public')->path($attachment->file_path),
+        Storage::disk(DocumentAccess::diskForPath($attachment->file_path))->path($attachment->file_path),
         $attachment->original_name,
     );
 })->middleware('auth')->name('letter-attachments.download');
 
 Route::get('/dispositions/{disposition}/scan', function (Disposition $disposition) {
     abort_unless(DocumentAccess::canViewDispositionScan(auth()->user(), $disposition), 403);
-    abort_unless($disposition->scan_path && Storage::disk('public')->exists($disposition->scan_path), 404);
+    abort_unless($disposition->scan_path && Storage::disk(DocumentAccess::diskForPath($disposition->scan_path))->exists($disposition->scan_path), 404);
 
     ActivityLog::record('disposition_scan.reviewed', 'Scan disposisi direview: '.$disposition->letter?->number, $disposition);
 
-    return response()->file(Storage::disk('public')->path($disposition->scan_path));
+    return response()->file(Storage::disk(DocumentAccess::diskForPath($disposition->scan_path))->path($disposition->scan_path));
 })->middleware('auth')->name('dispositions.scan.review');
 
 Route::get('/dispositions/{disposition}/scan/download', function (Disposition $disposition) {
     abort_unless(DocumentAccess::canViewDispositionScan(auth()->user(), $disposition), 403);
-    abort_unless($disposition->scan_path && Storage::disk('public')->exists($disposition->scan_path), 404);
+    abort_unless($disposition->scan_path && Storage::disk(DocumentAccess::diskForPath($disposition->scan_path))->exists($disposition->scan_path), 404);
 
     ActivityLog::record('disposition_scan.downloaded', 'Scan disposisi didownload: '.$disposition->letter?->number, $disposition);
 
     return response()->download(
-        Storage::disk('public')->path($disposition->scan_path),
+        Storage::disk(DocumentAccess::diskForPath($disposition->scan_path))->path($disposition->scan_path),
         $disposition->scan_original_name ?: basename($disposition->scan_path),
     );
 })->middleware('auth')->name('dispositions.scan.download');
@@ -166,6 +166,7 @@ Route::get('/decision-letter-numbers/{record}/file/download', function (Decision
 })->middleware('auth')->name('sk-numbering.file.download');
 
 Route::get('/letters/{letter}/template/pdf', function (Letter $letter) {
+    abort_unless(DocumentAccess::canViewLetter(auth()->user(), $letter), 403);
     abort_unless($letter->type === 'Keluar' && $letter->outgoing_body, 404);
 
     ActivityLog::record('letter.template_pdf_viewed', 'Template surat keluar dibuka untuk PDF: '.$letter->number, $letter);
@@ -177,6 +178,7 @@ Route::get('/letters/{letter}/template/pdf', function (Letter $letter) {
 })->middleware('auth')->name('letters.template.pdf');
 
 Route::get('/letters/{letter}/template/docx', function (Letter $letter) {
+    abort_unless(DocumentAccess::canViewLetter(auth()->user(), $letter), 403);
     abort_unless($letter->type === 'Keluar' && $letter->outgoing_body, 404);
 
     $path = OutgoingLetterDocx::make($letter);

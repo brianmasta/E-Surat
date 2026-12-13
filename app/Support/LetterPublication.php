@@ -29,8 +29,41 @@ class LetterPublication
     public static function canReview(User $user, LetterApproval $approval, Letter $letter): bool
     {
         return $user->canReviewAs($approval->target_role)
+            && ($approval->step !== 'Paraf Konsep' || $user->isSuperadmin()
+                || (int) ($letter->publication['reviewer_id'] ?? 0) === $user->id)
             && (! $letter->isDecision() || $approval->step !== self::SIGNATURE_STEP
                 || $user->isSuperadmin() || (int) ($letter->publication['signer_id'] ?? 0) === $user->id);
+    }
+
+    public static function reviewers()
+    {
+        return User::query()->where('role', 'Kepala Bagian')->where('is_active', true)->orderBy('name');
+    }
+
+    public static function assignReviewer(int $id, ?int $reviewerId): Letter
+    {
+        abort_unless(auth()->user()?->isAdmin() && auth()->user()->is_active, 403);
+
+        return DB::transaction(function () use ($id, $reviewerId) {
+            $letter = Letter::query()->lockForUpdate()->findOrFail($id);
+            abort_unless($letter->usesPublicationWorkflow()
+                && in_array($letter->status, ['Konsep', 'Revisi Konsep', 'Menunggu Paraf'], true), 422);
+            $currentId = $letter->publication['reviewer_id'] ?? null;
+            $reviewer = self::reviewers()->find($reviewerId ?? $currentId ?? 0);
+            if (! $reviewer && $reviewerId === null) {
+                $candidates = self::reviewers()->limit(2)->get();
+                $reviewer = $candidates->count() === 1 ? $candidates->first() : null;
+            }
+            if (! $reviewer) {
+                throw ValidationException::withMessages(['reviewerId' => 'Pilih Kepala Bagian yang aktif sebagai pemeriksa.']);
+            }
+            if ((int) $currentId !== $reviewer->id) {
+                $letter->update(['publication' => [...$letter->publication, 'reviewer_id' => $reviewer->id, 'reviewer_name' => $reviewer->name]]);
+                ActivityLog::record('letter.reviewer_assigned', 'Pemeriksa konsep ditetapkan: '.$reviewer->name, $letter, ['reviewer_id' => $reviewer->id]);
+            }
+
+            return $letter;
+        });
     }
 
     public static function draft(string $register = 'letter'): array

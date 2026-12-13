@@ -174,10 +174,14 @@ class DailyNumberingTest extends TestCase
         $this->getJson('/api/mobile/numbering?letter_date=2026-12-10')
             ->assertOk()->assertJsonPath('numbering.next_sequence', 19);
 
-        $this->postJson("/api/mobile/letters/$id/approvals/start")->assertOk();
+        $otherHead = User::factory()->create(['role' => 'Kepala Bagian', 'is_active' => true]);
+        $this->postJson("/api/mobile/letters/$id/approvals/start", ['reviewer_id' => $head->id])->assertOk();
         [$review, $approval, $signature] = Letter::findOrFail($id)->approvals()->pluck('id')->all();
         $this->assertFalse(\App\Support\TaskInbox::pendingApprovals($leader)->contains('id', $signature));
         $this->postJson("/api/mobile/approvals/$review/approve")->assertForbidden();
+        $this->actingAs($otherHead)->getJson("/api/mobile/letters/$id")->assertNotFound();
+        $this->postJson("/api/mobile/approvals/$review/approve")->assertForbidden();
+        $this->assertFalse(\App\Support\TaskInbox::pendingApprovals($otherHead)->contains('id', $review));
         $this->actingAs($head)->get('/?detail='.$id)->assertOk()->assertSee('Paraf Konsep');
         $this->postJson("/api/mobile/approvals/$review/reject", ['note' => 'Perbaiki perihal'])->assertOk()
             ->assertJsonPath('letter.status', 'Revisi Konsep');

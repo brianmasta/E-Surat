@@ -13,6 +13,63 @@ class WorkspaceAccessTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_existing_mobile_token_stops_working_when_account_is_disabled(): void
+    {
+        $admin = User::where('role', 'Admin Sekretariat')->firstOrFail();
+        $token = $admin->createToken('uji')->plainTextToken;
+        $admin->update(['is_active' => false]);
+
+        foreach (['me', 'numbering', 'letters'] as $endpoint) {
+            $this->withToken($token)->getJson('/api/mobile/'.$endpoint)->assertForbidden();
+        }
+    }
+
+    public function test_staff_can_update_own_disposition_but_not_read_unassigned_restricted_letters(): void
+    {
+        $staff = User::where('role', 'Staf Sekretariat')->firstOrFail();
+        $secretary = User::where('role', 'Sekretaris Pribadi')->firstOrFail();
+        $secret = Letter::create([
+            'type' => 'Masuk', 'unit_code' => 'SET-MRP', 'number' => 'ACCESS/SECRET/001',
+            'subject' => 'Surat terbatas untuk uji akses', 'external_party' => 'Instansi',
+            'letter_date' => now()->toDateString(), 'nature' => 'Terbatas', 'status' => 'Baru',
+        ]);
+        $this->actingAs($staff);
+        $this->getJson('/api/mobile/numbering')->assertForbidden();
+        $this->getJson('/api/mobile/letters/'.$secret->id)->assertNotFound();
+        $this->get(route('letters.document.review', $secret))->assertForbidden();
+        $this->actingAs($secretary)->getJson('/api/mobile/letters/'.$secret->id)->assertNotFound();
+        $this->postJson('/api/mobile/letters/'.$secret->id.'/dispositions')->assertForbidden();
+
+        $assigned = $secret->dispositions()->create([
+            'sender_name' => 'Pimpinan', 'recipient_name' => $staff->name,
+            'instruction' => 'Tindak lanjuti', 'status' => 'Belum Dibaca',
+        ]);
+        $this->actingAs($staff)->getJson('/api/mobile/letters/'.$secret->id)->assertOk();
+        $this->patchJson('/api/mobile/dispositions/'.$assigned->id.'/status', ['status' => 'Selesai'])->assertOk();
+        $this->postJson('/api/mobile/dispositions/'.$assigned->id.'/forward')->assertForbidden();
+    }
+
+    public function test_existing_restricted_files_can_be_moved_out_of_public_storage(): void
+    {
+        \Illuminate\Support\Facades\Storage::fake('public');
+        \Illuminate\Support\Facades\Storage::fake('local');
+        $admin = User::where('role', 'Admin Sekretariat')->firstOrFail();
+        $this->actingAs($admin);
+        $path = 'dokumen-surat/terbatas.pdf';
+        \Illuminate\Support\Facades\Storage::disk('public')->put($path, 'isi uji');
+        $letter = Letter::create([
+            'type' => 'Masuk', 'unit_code' => 'SET-MRP', 'number' => 'ACCESS/FILE/001',
+            'subject' => 'Dokumen uji', 'external_party' => 'Instansi', 'letter_date' => now()->toDateString(),
+            'nature' => 'Rahasia', 'file_path' => $path,
+        ]);
+
+        $this->artisan('documents:protect-restricted')->assertSuccessful();
+        $this->assertSame('naskah-terbatas/'.$path, $letter->fresh()->file_path);
+        \Illuminate\Support\Facades\Storage::disk('public')->assertMissing($path);
+        \Illuminate\Support\Facades\Storage::disk('local')->assertExists('naskah-terbatas/'.$path);
+        $this->get(route('letters.document.review', $letter))->assertOk();
+    }
+
     public function test_access_settings_show_role_permissions_to_admin_only(): void
     {
         $this->actingAs(User::where('role', 'Admin Sekretariat')->firstOrFail());

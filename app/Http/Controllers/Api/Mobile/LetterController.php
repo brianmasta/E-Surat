@@ -49,6 +49,7 @@ class LetterController extends Controller
 
     public function show(Letter $letter)
     {
+        abort_unless(\App\Support\DocumentAccess::canViewLetter(auth()->user(), $letter), 404);
         $letter->load('classification', 'attachments', 'approvals', 'dispositions.children');
 
         return response()->json([
@@ -76,7 +77,7 @@ class LetterController extends Controller
             'external_party' => ['required', 'string', 'max:255'],
             'letter_date' => ['required', 'date'],
             'received_date' => ['nullable', 'required_if:type,Masuk', 'date'],
-            'nature' => ['nullable', 'in:Biasa,Penting,Rahasia,Sangat Rahasia'],
+            'nature' => ['nullable', 'in:Biasa,Penting,Terbatas,Rahasia,Sangat Rahasia'],
             'urgency' => ['nullable', 'in:Normal,Segera,Sangat Segera'],
             'due_date' => ['nullable', 'date', 'after_or_equal:received_date'],
             'archive_location' => ['nullable', 'string', 'max:255'],
@@ -94,7 +95,9 @@ class LetterController extends Controller
         $isOutgoing = $validated['type'] === 'Keluar';
         $number = $validated['number'] ?? 'SM/'.$unitCode.'/'.now()->format('YmdHis');
 
-        $filePath = $request->file('document')?->store('dokumen-surat', 'public');
+        $filePath = $request->hasFile('document')
+            ? \App\Support\DocumentAccess::store($request->file('document'), 'dokumen-surat', $validated['nature'] ?? null)
+            : null;
         $outgoingMode = $validated['type'] === 'Keluar' ? ($validated['outgoing_input_mode'] ?? 'template') : null;
 
         $data = [
@@ -150,6 +153,7 @@ class LetterController extends Controller
     public function updateStatus(Request $request, Letter $letter)
     {
         abort_unless($request->user()?->isAdmin() || $request->user()?->isStaff(), 403);
+        abort_unless(\App\Support\DocumentAccess::canViewLetter($request->user(), $letter), 404);
 
         $validated = $request->validate([
             'status' => ['required', 'in:Baru,Disposisi Pimpinan,Disposisi,Diproses,Selesai'],
@@ -183,12 +187,12 @@ class LetterController extends Controller
             'document' => ['required', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:5120'],
         ]);
 
-        if ($letter->file_path && Storage::disk('public')->exists($letter->file_path)) {
-            Storage::disk('public')->delete($letter->file_path);
+        if ($letter->file_path && Storage::disk(\App\Support\DocumentAccess::diskForPath($letter->file_path))->exists($letter->file_path)) {
+            Storage::disk(\App\Support\DocumentAccess::diskForPath($letter->file_path))->delete($letter->file_path);
         }
 
         $letter->update([
-            'file_path' => $validated['document']->store('dokumen-surat', 'public'),
+            'file_path' => \App\Support\DocumentAccess::store($validated['document'], 'dokumen-surat', $letter->nature),
         ]);
 
         ActivityLog::record('mobile.letter.document_uploaded', 'Dokumen surat diunggah dari Android: '.$letter->number, $letter);
@@ -261,7 +265,7 @@ class LetterController extends Controller
             $letter->attachments()->create([
                 'category' => $category,
                 'original_name' => $file->getClientOriginalName(),
-                'file_path' => $file->store('lampiran-surat', 'public'),
+                'file_path' => \App\Support\DocumentAccess::store($file, 'lampiran-surat', $letter->nature),
                 'mime_type' => $file->getMimeType(),
                 'size' => $file->getSize(),
             ]);

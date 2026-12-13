@@ -9,6 +9,8 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class Letter extends Model
 {
+    public const RESTRICTED_NATURES = ['Terbatas', 'Rahasia', 'Sangat Rahasia'];
+
     protected $fillable = [
         'type',
         'outgoing_input_mode',
@@ -169,17 +171,23 @@ class Letter extends Model
             return $query->whereRaw('1 = 0');
         }
 
-        if ($user->isAdmin() || $user->isLeader() || $user->isPersonalSecretary() || $user->isStaff()) {
+        if ($user->isAdmin() || $user->isLeader()) {
             return $query;
+        }
+
+        $assignedTo = fn (Builder $dispositions) => $dispositions
+            ->where(fn (Builder $assigned) => $assigned->where('recipient_name', $user->name)->orWhere('sender_name', $user->name));
+
+        if ($user->isPersonalSecretary() || $user->isStaff()) {
+            return $query->where(fn (Builder $letters) => $letters
+                ->whereNotIn('nature', self::RESTRICTED_NATURES)->orWhereHas('dispositions', $assignedTo));
         }
 
         if ($user->isDepartmentHead()) {
             return $query->where(fn (Builder $letters) => $letters
-                ->whereHas('dispositions', fn (Builder $dispositions) => $dispositions
-                    ->where(fn (Builder $assigned) => $assigned->where('recipient_name', $user->name)->orWhere('sender_name', $user->name)))
-                ->orWhere(fn (Builder $review) => $review->whereNotNull('publication')
-                    ->where('status', 'Menunggu Paraf')
-                    ->whereHas('approvals', fn (Builder $approval) => $approval->where('target_role', $user->role)->where('status', 'Menunggu'))));
+                ->whereHas('dispositions', $assignedTo)
+                ->orWhere(fn (Builder $review) => $review->where('publication->reviewer_id', $user->id)
+                    ->where('status', 'Menunggu Paraf')));
         }
 
         return $query->whereRaw('1 = 0');

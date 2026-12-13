@@ -39,6 +39,7 @@ class MobileApiFormatter
             'number' => $letter->number,
             'concept_reference' => $letter->publication['concept_reference'] ?? null,
             'register' => $letter->isDecision() ? 'sk' : 'letter',
+            'reviewer_id' => $letter->publication['reviewer_id'] ?? null,
             'official_number' => ! $letter->usesPublicationWorkflow() || isset($letter->publication['issued_at']) ? $letter->number : null,
             'issued_at' => $letter->publication['issued_at'] ?? null,
             'subject' => $letter->subject,

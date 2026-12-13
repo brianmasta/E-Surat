@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\ActivityLog;
 use App\Models\AppSetting;
 use App\Models\Disposition;
+use App\Support\DocumentAccess;
 use App\Models\DispositionRecipient;
 use App\Models\Letter;
 use App\Support\MobileApiFormatter;
@@ -27,7 +28,8 @@ class DispositionController extends Controller
                     ->whereNull('letter_id')
                     ->orWhereHas('letter', fn ($query) => $query->where('type', 'Masuk'));
             })
-            ->when($user?->isDepartmentHead(), fn ($query) => $query->where('recipient_name', $user->name))
+            ->when($user?->isDepartmentHead() || $user?->isStaff(), fn ($query) => $query->where('recipient_name', $user->name))
+            ->where(fn ($query) => $query->whereNull('letter_id')->orWhereHas('letter', fn ($letters) => $letters->visibleTo($user)))
             ->when($status !== 'Semua', fn ($query) => $query->where('status', $status))
             ->when($search !== '', function ($query) use ($search) {
                 $query->where(function ($query) use ($search) {
@@ -59,7 +61,7 @@ class DispositionController extends Controller
 
     public function store(Request $request, Letter $letter)
     {
-        abort_unless($request->user()?->isAdmin() || $request->user()?->isLeader() || $request->user()?->isPersonalSecretary(), 403);
+        abort_unless(DocumentAccess::canCreateDisposition($request->user()) && DocumentAccess::canViewLetter($request->user(), $letter), 403);
         abort_unless($letter->canReceiveDisposition(), 422, 'Disposisi hanya bisa dibuat untuk surat masuk.');
 
         return $this->storeDispositions($request, $letter);
@@ -67,7 +69,7 @@ class DispositionController extends Controller
 
     public function storeStandalone(Request $request)
     {
-        abort_unless($request->user()?->isAdmin() || $request->user()?->isLeader() || $request->user()?->isPersonalSecretary(), 403);
+        abort_unless(DocumentAccess::canCreateDisposition($request->user()), 403);
 
         return $this->storeDispositions($request);
     }
@@ -109,7 +111,7 @@ class DispositionController extends Controller
                 'input_method' => 'Upload File Disposisi',
                 'input_by_name' => $user?->name,
                 'input_by_role' => $user?->role,
-                'scan_path' => $file->store('file-disposisi', 'public'),
+                'scan_path' => DocumentAccess::store($file, 'file-disposisi', $letter?->nature),
                 'scan_original_name' => $file->getClientOriginalName(),
                 'scan_mime_type' => $file->getMimeType(),
                 'scan_size' => $file->getSize(),
@@ -150,7 +152,7 @@ class DispositionController extends Controller
 
     public function forward(Request $request, Disposition $disposition)
     {
-        abort_unless($this->canActOnDisposition($request, $disposition), 403);
+        abort_unless(DocumentAccess::canForwardDisposition($request->user(), $disposition), 403);
 
         $validated = $request->validate([
             'recipient_id' => ['required', Rule::exists('disposition_recipients', 'id')->where('is_active', true)],
@@ -184,7 +186,7 @@ class DispositionController extends Controller
 
     public function updateStatus(Request $request, Disposition $disposition)
     {
-        abort_unless($this->canActOnDisposition($request, $disposition), 403);
+        abort_unless(DocumentAccess::canActOnDisposition($request->user(), $disposition), 403);
 
         $validated = $request->validate([
             'status' => ['required', 'in:Belum Dibaca,Diproses,Selesai'],
@@ -203,12 +205,4 @@ class DispositionController extends Controller
         ]);
     }
 
-    private function canActOnDisposition(Request $request, Disposition $disposition): bool
-    {
-        $user = $request->user();
-
-        return $user?->isAdmin()
-            || $user?->isLeader()
-            || ($user?->isDepartmentHead() && $disposition->recipient_name === $user->name);
-    }
 }

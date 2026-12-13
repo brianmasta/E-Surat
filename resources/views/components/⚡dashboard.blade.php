@@ -317,7 +317,7 @@ new class extends Component
         $this->selectedLetterId = $letterId;
         $this->outgoingDocument = null;
         $this->showDetailModal = true;
-        $this->reset('officialNumber');
+        $this->reset('officialNumber', 'reviewerId');
         $this->resetValidation('publicationAction');
     }
 
@@ -463,6 +463,15 @@ new class extends Component
 
     public string $officialNumber = '';
 
+    public ?int $reviewerId = null;
+
+    public function assignPublicationReviewer(int $id): void
+    {
+        $this->validate(['reviewerId' => ['required', 'integer', 'min:1']]);
+        LetterPublication::assignReviewer($id, $this->reviewerId);
+        $this->dispatch('notify', message: 'Pemeriksa ditetapkan.');
+    }
+
     public function fillSuggestedOfficialNumber(int $id): void
     {
         abort_unless($this->canManageLetters(), 403);
@@ -552,7 +561,7 @@ new class extends Component
             'externalParty' => ['required', 'string', 'max:255'],
             'letterDate' => ['required', 'date_format:Y-m-d'],
             'receivedDate' => ['nullable', 'required_if:type,Masuk', 'date'],
-            'nature' => ['required', 'in:Biasa,Penting,Rahasia,Sangat Rahasia'],
+            'nature' => ['required', 'in:Biasa,Penting,Terbatas,Rahasia,Sangat Rahasia'],
             'urgency' => ['required', 'in:Normal,Segera,Sangat Segera'],
             'dueDate' => ['nullable', 'date', 'after_or_equal:receivedDate'],
             'archiveLocation' => ['nullable', 'string', 'max:255'],
@@ -585,11 +594,11 @@ new class extends Component
         $filePath = $editingLetter?->file_path;
 
         if ($this->document) {
-            if ($editingLetter?->file_path && Storage::disk('public')->exists($editingLetter->file_path)) {
-                Storage::disk('public')->delete($editingLetter->file_path);
+            if ($editingLetter?->file_path && Storage::disk(\App\Support\DocumentAccess::diskForPath($editingLetter->file_path))->exists($editingLetter->file_path)) {
+                Storage::disk(\App\Support\DocumentAccess::diskForPath($editingLetter->file_path))->delete($editingLetter->file_path);
             }
 
-            $filePath = $this->document->store('dokumen-surat', 'public');
+            $filePath = \App\Support\DocumentAccess::store($this->document, 'dokumen-surat', $validated['nature']);
         }
 
         $data = [
@@ -673,13 +682,13 @@ new class extends Component
             return;
         }
 
-        if ($letter->file_path && Storage::disk('public')->exists($letter->file_path)) {
-            Storage::disk('public')->delete($letter->file_path);
+        if ($letter->file_path && Storage::disk(\App\Support\DocumentAccess::diskForPath($letter->file_path))->exists($letter->file_path)) {
+            Storage::disk(\App\Support\DocumentAccess::diskForPath($letter->file_path))->delete($letter->file_path);
         }
 
         foreach ($letter->attachments as $attachment) {
-            if (Storage::disk('public')->exists($attachment->file_path)) {
-                Storage::disk('public')->delete($attachment->file_path);
+            if (Storage::disk(\App\Support\DocumentAccess::diskForPath($attachment->file_path))->exists($attachment->file_path)) {
+                Storage::disk(\App\Support\DocumentAccess::diskForPath($attachment->file_path))->delete($attachment->file_path);
             }
         }
 
@@ -706,12 +715,12 @@ new class extends Component
             'outgoingDocument' => ['required', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:5120'],
         ]);
 
-        if ($letter->file_path && Storage::disk('public')->exists($letter->file_path)) {
-            Storage::disk('public')->delete($letter->file_path);
+        if ($letter->file_path && Storage::disk(\App\Support\DocumentAccess::diskForPath($letter->file_path))->exists($letter->file_path)) {
+            Storage::disk(\App\Support\DocumentAccess::diskForPath($letter->file_path))->delete($letter->file_path);
         }
 
         $letter->update([
-            'file_path' => $this->outgoingDocument->store('dokumen-surat', 'public'),
+            'file_path' => \App\Support\DocumentAccess::store($this->outgoingDocument, 'dokumen-surat', $letter->nature),
         ]);
 
         $this->outgoingDocument = null;
@@ -757,6 +766,10 @@ new class extends Component
             $this->addError('publicationAction', 'Isi kode klasifikasi arsip sebelum mengajukan pemeriksaan.');
 
             return;
+        }
+        if ($letter->usesPublicationWorkflow()) {
+            $letter = LetterPublication::assignReviewer($letter->id, $this->reviewerId);
+            $letter->load('approvals');
         }
         if ($letter->approvals->isEmpty()) {
             foreach ($this->approvalSteps($letter) as $step) {
@@ -876,6 +889,9 @@ new class extends Component
 
             return;
         }
+        if ($letter->usesPublicationWorkflow()) {
+            $letter = LetterPublication::assignReviewer($letter->id, $this->reviewerId);
+        }
 
         $letter->approvals()
             ->when(! $letter->usesPublicationWorkflow(), fn ($query) => $query->where('sort_order', '>=', $rejectedApproval->sort_order))
@@ -986,7 +1002,7 @@ new class extends Component
             $letter->attachments()->create([
                 'category' => $category,
                 'original_name' => $file->getClientOriginalName(),
-                'file_path' => $file->store('lampiran-surat', 'public'),
+                'file_path' => \App\Support\DocumentAccess::store($file, 'lampiran-surat', $letter->nature),
                 'mime_type' => $file->getMimeType(),
                 'size' => $file->getSize(),
             ]);
@@ -1001,7 +1017,7 @@ new class extends Component
     {
         abort_unless($this->canDispose(), 403);
 
-        $letter = Letter::findOrFail($letterId);
+        $letter = Letter::visibleTo(auth()->user())->findOrFail($letterId);
         abort_unless($letter->canReceiveDisposition(), 422);
 
         $this->resetValidation();
@@ -1052,7 +1068,7 @@ new class extends Component
         $scanData = [];
 
         if ($this->dispositionScan) {
-            $path = $this->dispositionScan->store('file-disposisi', 'public');
+            $path = \App\Support\DocumentAccess::store($this->dispositionScan, 'file-disposisi', $letter->nature);
             $scanData = [
                 'input_method' => 'Upload File Disposisi',
                 'scan_path' => $path,
@@ -1105,7 +1121,7 @@ new class extends Component
     {
         abort_unless($this->canUpdateStatus(), 403);
 
-        $letter = Letter::findOrFail($letterId);
+        $letter = Letter::visibleTo(auth()->user())->findOrFail($letterId);
         abort_if($letter->usesPublicationWorkflow(), 422, 'Gunakan tahapan penerbitan untuk mengubah status.');
         $letter->update(['status' => $status]);
 
@@ -1143,9 +1159,7 @@ new class extends Component
 
     public function canDispose(): bool
     {
-        $user = auth()->user();
-
-        return $user?->isAdmin() || $user?->isLeader();
+        return \App\Support\DocumentAccess::canCreateDisposition(auth()->user());
     }
 
     public function canUpdateStatus(): bool
@@ -1570,6 +1584,23 @@ new class extends Component
                             <section class="space-y-3 rounded-lg border border-slate-200 p-4" aria-label="Penerbitan Surat">
                                 <h3 class="font-bold">Penerbitan Surat</h3>
                                 <p class="text-sm">ID konsep {{ $selectedLetter->publication['concept_reference'] }}</p>
+                                @if (isset($selectedLetter->publication['reviewer_name']))
+                                    <p class="text-sm">Pemeriksa paraf {{ $selectedLetter->publication['reviewer_name'] }}</p>
+                                @endif
+                                @if ($this->canManageLetters() && in_array($selectedLetter->status, ['Konsep', 'Revisi Konsep', 'Menunggu Paraf'], true))
+                                    <div class="flex flex-wrap items-end gap-2">
+                                        <label class="grid gap-1 text-sm font-semibold">Kepala Bagian pemeriksa
+                                            <select wire:model="reviewerId" class="form-select">
+                                                <option value="">Pilih pemeriksa</option>
+                                                @foreach (LetterPublication::reviewers()->get(['id', 'name']) as $reviewer)
+                                                    <option value="{{ $reviewer->id }}">{{ $reviewer->name }}</option>
+                                                @endforeach
+                                            </select>
+                                        </label>
+                                        <button type="button" wire:click="assignPublicationReviewer({{ $selectedLetter->id }})" class="btn btn-outline-secondary">Tetapkan Pemeriksa</button>
+                                    </div>
+                                    @error('reviewerId') <p class="text-sm text-rose-700">{{ $message }}</p> @enderror
+                                @endif
                                 @if ($selectedLetter->isDecision() && $selectedLetter->signer_name)
                                     <p class="text-sm">Pejabat penandatangan {{ $selectedLetter->signer_name }}</p>
                                 @endif
@@ -2019,6 +2050,7 @@ new class extends Component
                                     <option>Biasa</option>
                                     <option>Penting</option>
                                     <option>Rahasia</option>
+                                    <option>Terbatas</option>
                                     <option>Sangat Rahasia</option>
                                 </select>
                                 @error('nature') <span class="text-xs text-rose-600">{{ $message }}</span> @enderror
