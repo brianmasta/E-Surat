@@ -6,8 +6,11 @@ use App\Models\ArchiveClassification;
 use App\Models\DispositionRecipient;
 use App\Models\Letter;
 use App\Models\LetterApproval;
+use App\Models\User;
 use App\Support\TaskInbox;
 use App\Support\LetterNumbering;
+use App\Support\LetterPublication;
+use App\Support\DailyNumbering;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\Rule;
 use App\Livewire\Concerns\WorkspacePanel;
@@ -29,6 +32,11 @@ new class extends Component
 
     #[\Livewire\Attributes\Locked]
     public string $initialAction = '';
+
+    #[\Livewire\Attributes\Locked]
+    public string $draftRegister = 'letter';
+
+    public ?int $decisionSigner = null;
 
     public string $search = '';
 
@@ -134,15 +142,23 @@ new class extends Component
         $this->unitFilter = in_array(request('unit'), ['Semua', ...$unitCodes], true)
             ? request('unit')
             : 'Semua';
+        if (request('publication') === 'ready' && $this->canManageLetters()) {
+            $this->statusFilter = 'Siap Dicatat';
+        }
         $this->selectedLetterId = Letter::visibleTo(auth()->user())->latest('letter_date')->value('id');
+        if ($detailId = request()->integer('detail')) {
+            $this->openDetailModal($detailId);
+        }
 
-        if (request('create') === 'Keluar' && $this->canManageLetters()) {
+        if (in_array(request('create'), ['Keluar', 'SK'], true) && $this->canManageLetters()) {
             $requestedUnit = is_string(request('unit')) ? request('unit') : null;
             $this->openLetterForm('Keluar', $requestedUnit);
-
-            if (is_string(request('number')) && trim(request('number')) !== '') {
-                $this->number = trim(request('number'));
+            $this->draftRegister = request('create') === 'SK' ? 'sk' : 'letter';
+            if ($this->draftRegister === 'sk') {
+                $this->outgoingInputMode = 'upload';
+                $this->decisionSigner = User::where('role', 'Pimpinan MRP')->where('is_active', true)->orderBy('id')->value('id');
             }
+
 
             if (is_string(request('letter_date')) && preg_match('/^\d{4}-\d{2}-\d{2}$/', request('letter_date'))) {
                 $this->letterDate = request('letter_date');
@@ -301,6 +317,8 @@ new class extends Component
         $this->selectedLetterId = $letterId;
         $this->outgoingDocument = null;
         $this->showDetailModal = true;
+        $this->reset('officialNumber');
+        $this->resetValidation('publicationAction');
     }
 
     public function openLetterForm(string $type = 'Masuk', ?string $unitCode = null): void
@@ -309,18 +327,21 @@ new class extends Component
 
         $this->resetValidation();
         $this->editingLetterId = null;
+        $this->draftRegister = 'letter';
+        $this->decisionSigner = null;
         $this->type = $type;
         $this->unitCode = $this->normalizeUnitCode($unitCode);
         $this->classificationCode = '';
         $this->agendaNumber = $type === 'Masuk' ? $this->nextAgendaNumber($this->unitCode) : '';
-        $this->number = $type === 'Keluar' ? $this->nextLetterNumber($this->unitCode, $this->classificationCode) : '';
+        $this->number = '';
         $this->subject = '';
         $this->outgoingInputMode = 'template';
         $this->outgoingBody = $type === 'Keluar' ? $this->defaultOutgoingBody() : '';
         $this->signerName = '';
         $this->signerTitle = AppSetting::agency()['leader_title'];
         $this->externalParty = '';
-        $this->letterDate = now()->toDateString();
+        $this->letterDate = $type === 'Keluar' && DailyNumbering::applies(DailyNumbering::today())
+            ? DailyNumbering::today() : now()->toDateString();
         $this->receivedDate = now()->toDateString();
         $this->nature = 'Biasa';
         $this->urgency = 'Normal';
@@ -344,7 +365,10 @@ new class extends Component
         $letter = Letter::findOrFail($letterId);
 
         $this->resetValidation();
+        abort_unless($letter->canEditContent(), 422, 'Isi surat terkunci selama proses penerbitan.');
         $this->editingLetterId = $letter->id;
+        $this->draftRegister = $letter->isDecision() ? 'sk' : 'letter';
+        $this->decisionSigner = $letter->publication['signer_id'] ?? null;
         $this->type = $letter->type;
         $this->unitCode = $letter->unit_code;
         $this->classificationCode = $letter->classification_code ?? '';
@@ -377,7 +401,7 @@ new class extends Component
     public function updatedType(string $value): void
     {
         if ($value === 'Keluar' && $this->number === '') {
-            $this->number = $this->nextLetterNumber($this->unitCode, $this->classificationCode);
+            $this->number = '';
         }
 
         if ($value === 'Keluar' && $this->outgoingBody === '') {
@@ -404,7 +428,7 @@ new class extends Component
         }
 
         if ($this->type === 'Keluar') {
-            $this->number = $this->nextLetterNumber($value, $this->classificationCode);
+            $this->number = '';
         }
 
         if ($this->type === 'Masuk') {
@@ -419,8 +443,87 @@ new class extends Component
         }
 
         if ($this->type === 'Keluar') {
-            $this->number = $this->nextLetterNumber($this->unitCode, $value);
+            $this->number = '';
         }
+    }
+
+    public string $dispatchDate = '';
+
+    public string $dispatchRecipient = '';
+
+    public string $dispatchMethod = '';
+
+    public string $publicationArchiveLocation = '';
+
+    public string $cancellationReason = '';
+
+    public $publicationDocument;
+
+    public $dispatchProof;
+
+    public string $officialNumber = '';
+
+    public function fillSuggestedOfficialNumber(int $id): void
+    {
+        abort_unless($this->canManageLetters(), 403);
+        $letter = Letter::findOrFail($id);
+        abort_unless($letter->usesPublicationWorkflow() && $letter->status === 'Siap Dicatat', 422);
+        $this->officialNumber = LetterPublication::suggestedNumber($letter) ?? '';
+    }
+
+    public function issueOfficialNumber(int $id): void
+    {
+        LetterPublication::issue($id, $this->officialNumber);
+        $this->reset('officialNumber');
+        $this->dispatchDate = DailyNumbering::today();
+        $this->dispatch('notify', message: 'Nomor resmi dicatat.');
+    }
+
+    public function recordPublicationDispatch(int $id): void
+    {
+        abort_unless($this->canManageLetters(), 403);
+        $data = $this->validate([
+            'dispatchDate' => ['required', 'date_format:Y-m-d'],
+            'dispatchRecipient' => ['required', 'string', 'max:255'],
+            'dispatchMethod' => ['required', 'string', 'max:100'],
+            'publicationDocument' => ['required', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:5120'],
+            'dispatchProof' => ['nullable', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:5120'],
+        ]);
+        LetterPublication::recordDispatch($id, [
+            'date' => $data['dispatchDate'], 'recipient' => $data['dispatchRecipient'], 'method' => $data['dispatchMethod'],
+        ], $data['publicationDocument'], $data['dispatchProof'] ?? null);
+        $this->reset('dispatchDate', 'dispatchRecipient', 'dispatchMethod', 'publicationDocument', 'dispatchProof');
+        $this->dispatch('notify', message: 'Pengiriman dicatat.');
+    }
+
+    public function archivePublication(int $id): void
+    {
+        abort_unless($this->canManageLetters(), 403);
+        $letter = Letter::findOrFail($id);
+        if ($letter->isDecision() && $letter->status === 'Terbit') {
+            $data = $this->validate([
+                'publicationArchiveLocation' => ['required', 'string', 'max:255'],
+                'publicationDocument' => ['required', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:5120'],
+            ]);
+            LetterPublication::archiveDecision($id, $data['publicationArchiveLocation'], $data['publicationDocument']);
+            $this->reset('publicationArchiveLocation', 'publicationDocument');
+            $this->dispatch('notify', message: 'SK diarsipkan.');
+
+            return;
+        }
+
+        $data = $this->validate(['publicationArchiveLocation' => ['required', 'string', 'max:255']]);
+        LetterPublication::archive($id, $data['publicationArchiveLocation']);
+        $this->reset('publicationArchiveLocation');
+        $this->dispatch('notify', message: 'Surat diarsipkan.');
+    }
+
+    public function cancelPublication(int $id): void
+    {
+        $data = $this->validate(['cancellationReason' => ['required', 'string', 'max:500']]);
+        LetterPublication::cancel($id, $data['cancellationReason']);
+        $this->reset('cancellationReason');
+        $this->dispatch('notify', message: 'Penerbitan surat dibatalkan.');
     }
 
     public function saveLetter(): void
@@ -428,20 +531,26 @@ new class extends Component
         abort_unless($this->canManageLetters(), 403);
 
         $editingLetter = $this->editingLetterId ? Letter::findOrFail($this->editingLetterId) : null;
+        abort_if($editingLetter && ! $editingLetter->canEditContent(), 422, 'Isi surat terkunci selama proses penerbitan.');
+        abort_if($editingLetter && $editingLetter->type !== $this->type, 422, 'Jenis surat yang sudah dicatat tidak dapat diubah.');
+        $newDraft = ! $editingLetter && $this->type === 'Keluar';
+        abort_if($this->draftRegister === 'sk' && $this->type !== 'Keluar', 422);
+        $issued = $editingLetter?->type === 'Keluar' && DailyNumbering::issued('letter', $editingLetter->number);
 
         $validated = $this->validate([
             'type' => ['required', 'in:Masuk,Keluar'],
             'unitCode' => ['required', Rule::in($this->unitCodes())],
-            'classificationCode' => ['nullable', 'exists:archive_classifications,code'],
+            'classificationCode' => [Rule::requiredIf($this->draftRegister === 'sk'), 'nullable', 'exists:archive_classifications,code'],
+            'decisionSigner' => [Rule::requiredIf($this->draftRegister === 'sk'), 'nullable', Rule::exists('users', 'id')->where('role', 'Pimpinan MRP')->where('is_active', true)],
             'agendaNumber' => ['nullable', 'required_if:type,Masuk', 'string', 'max:100', Rule::unique('letters', 'agenda_number')->ignore($this->editingLetterId)],
-            'number' => ['nullable', 'string', 'max:100', Rule::unique('letters', 'number')->ignore($this->editingLetterId)],
+            'number' => ['nullable', 'string', 'max:100', ...($newDraft || $issued ? [] : [Rule::unique('letters', 'number')->ignore($this->editingLetterId)])],
             'subject' => ['required', 'string', 'max:255'],
             'outgoingInputMode' => ['required', 'in:template,upload'],
             'outgoingBody' => ['nullable', Rule::requiredIf($this->type === 'Keluar' && $this->outgoingInputMode === 'template'), 'string', 'max:5000'],
             'signerName' => ['nullable', 'string', 'max:255'],
             'signerTitle' => ['nullable', 'string', 'max:255'],
             'externalParty' => ['required', 'string', 'max:255'],
-            'letterDate' => ['required', 'date'],
+            'letterDate' => ['required', 'date_format:Y-m-d'],
             'receivedDate' => ['nullable', 'required_if:type,Masuk', 'date'],
             'nature' => ['required', 'in:Biasa,Penting,Rahasia,Sangat Rahasia'],
             'urgency' => ['required', 'in:Normal,Segera,Sangat Segera'],
@@ -451,13 +560,28 @@ new class extends Component
             'retentionCategory' => ['required', 'in:Aktif,Inaktif,Permanen,Siap Musnah,Dimusnahkan'],
             'retentionUntil' => ['nullable', 'date'],
             'archiveNotes' => ['nullable', 'string', 'max:1000'],
-            'document' => ['nullable', Rule::requiredIf($this->type === 'Keluar' && $this->outgoingInputMode === 'upload' && ! $editingLetter?->file_path), 'file', 'mimes:pdf,jpg,jpeg,png', 'max:5120'],
+            'document' => ['nullable', Rule::requiredIf($this->type === 'Keluar' && $this->outgoingInputMode === 'upload' && $this->draftRegister !== 'sk' && ! $editingLetter?->file_path), 'file', 'mimes:pdf,jpg,jpeg,png', 'max:5120'],
             'attachmentFiles.*' => ['nullable', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:5120'],
             'memoFiles.*' => ['nullable', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:5120'],
             'supportingFiles.*' => ['nullable', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:5120'],
         ]);
 
-        $number = $validated['number'] ?: ($validated['type'] === 'Keluar' ? $this->nextLetterNumber($validated['unitCode'], $validated['classificationCode'] ?? null) : 'SM/'.$validated['unitCode'].'/'.now()->format('YmdHis'));
+        $number = $validated['number'] ?: ($editingLetter?->number ?? 'SM/'.$validated['unitCode'].'/'.now()->format('YmdHis'));
+        if ($editingLetter && $issued) {
+            if ($editingLetter->type !== $validated['type'] || $editingLetter->unit_code !== $validated['unitCode']
+                || $editingLetter->letter_date->toDateString() !== $validated['letterDate']) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['letterDate' => 'Tanggal, jenis, dan unit nomor yang sudah dicatat tidak dapat diubah.']);
+            }
+            $number = $editingLetter->number;
+        }
+
+        if ($editingLetter?->usesPublicationWorkflow()) {
+            $number = $editingLetter->number;
+        }
+        if ($this->draftRegister === 'sk') {
+            $validated['outgoingInputMode'] = 'upload';
+        }
+
         $filePath = $editingLetter?->file_path;
 
         if ($this->document) {
@@ -495,15 +619,24 @@ new class extends Component
         ];
 
         if ($editingLetter) {
+            if ($editingLetter->isDecision()) {
+                $data['publication'] = [...$editingLetter->publication, 'signer_id' => $validated['decisionSigner']];
+                $data['signer_name'] = User::find($validated['decisionSigner'])?->name;
+            }
             $oldNumber = $editingLetter->number;
             $editingLetter->update($data);
             $letter = $editingLetter->refresh();
         } else {
             $oldNumber = null;
-            $letter = Letter::create($data);
+            $draft = $newDraft ? LetterPublication::draft($this->draftRegister) : [];
+            if ($this->draftRegister === 'sk') {
+                $draft['publication']['signer_id'] = $validated['decisionSigner'];
+                $draft['signer_name'] = User::find($validated['decisionSigner'])?->name;
+            }
+            $letter = Letter::create(array_replace($data, $draft));
         }
 
-        if ($validated['type'] === 'Keluar' && (! $editingLetter || $oldNumber !== $number)) {
+        if ($validated['type'] === 'Keluar' && ! $newDraft && ! $issued && ! $letter->usesPublicationWorkflow() && (! $editingLetter || $oldNumber !== $number)) {
             $this->advanceNextLetterSequence($number);
         }
 
@@ -529,6 +662,16 @@ new class extends Component
 
         $letter = Letter::with('attachments')->findOrFail($letterId);
         $number = $letter->number;
+
+        abort_if($letter->usesPublicationWorkflow(), 422, 'Gunakan tindakan pembatalan penerbitan.');
+
+        if (DailyNumbering::issued('letter', $number) && $letter->type === 'Keluar') {
+            $letter->update(['status' => 'Batal']);
+            ActivityLog::record('letter.cancelled', 'Nomor surat dibatalkan: '.$number, $letter);
+            $this->dispatch('notify', message: 'Surat dibatalkan dan slot nomor tetap tercatat.');
+
+            return;
+        }
 
         if ($letter->file_path && Storage::disk('public')->exists($letter->file_path)) {
             Storage::disk('public')->delete($letter->file_path);
@@ -558,6 +701,7 @@ new class extends Component
         $letter = Letter::findOrFail($letterId);
         abort_unless($letter->type === 'Keluar', 403);
 
+        abort_unless($letter->canEditContent(), 422, 'Isi surat terkunci selama proses penerbitan.');
         $this->validate([
             'outgoingDocument' => ['required', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:5120'],
         ]);
@@ -581,6 +725,7 @@ new class extends Component
 
         $letter = Letter::findOrFail($letterId);
 
+        abort_unless($letter->canEditContent(), 422, 'Isi surat terkunci selama proses penerbitan.');
         $this->validate([
             'attachmentFiles.*' => ['nullable', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:5120'],
             'memoFiles.*' => ['nullable', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:5120'],
@@ -607,8 +752,14 @@ new class extends Component
         $letter = Letter::with('approvals')->findOrFail($letterId);
         abort_unless($letter->type === 'Keluar', 403);
 
+        abort_if($letter->usesPublicationWorkflow() && $letter->status !== 'Konsep', 422);
+        if ($letter->usesPublicationWorkflow() && ! $letter->classification_code) {
+            $this->addError('publicationAction', 'Isi kode klasifikasi arsip sebelum mengajukan pemeriksaan.');
+
+            return;
+        }
         if ($letter->approvals->isEmpty()) {
-            foreach ($this->approvalSteps() as $step) {
+            foreach ($this->approvalSteps($letter) as $step) {
                 $letter->approvals()->create($step);
             }
         }
@@ -625,6 +776,13 @@ new class extends Component
 
         abort_unless($this->canActOnApproval($approval), 403);
         abort_unless($approval->status === 'Menunggu', 422);
+
+        if ($approval->letter->usesPublicationWorkflow()) {
+            LetterPublication::review($approval, true);
+            $this->dispatch('notify', message: $approval->step.' berhasil diproses.');
+
+            return;
+        }
 
         $user = auth()->user();
         $approval->update([
@@ -668,6 +826,14 @@ new class extends Component
             'revisionNote' => ['required', 'string', 'max:1000'],
         ]);
 
+        if ($approval->letter->usesPublicationWorkflow()) {
+            LetterPublication::review($approval, false, $validated['revisionNote']);
+            $this->reset('revisionApprovalId', 'revisionNote', 'showRevisionModal');
+            $this->dispatch('notify', message: 'Konsep surat dikembalikan untuk revisi.');
+
+            return;
+        }
+
         $user = auth()->user();
         $approval->update([
             'status' => 'Ditolak',
@@ -705,9 +871,14 @@ new class extends Component
             ->first();
 
         abort_unless($rejectedApproval !== null, 422);
+        if ($letter->usesPublicationWorkflow() && ! $letter->classification_code) {
+            $this->addError('publicationAction', 'Isi kode klasifikasi arsip sebelum mengajukan ulang.');
+
+            return;
+        }
 
         $letter->approvals()
-            ->where('sort_order', '>=', $rejectedApproval->sort_order)
+            ->when(! $letter->usesPublicationWorkflow(), fn ($query) => $query->where('sort_order', '>=', $rejectedApproval->sort_order))
             ->update([
                 'status' => 'Menunggu',
                 'actor_name' => null,
@@ -716,7 +887,7 @@ new class extends Component
                 'acted_at' => null,
             ]);
 
-        $letter->update(['status' => $this->waitingStatusForApprovalStep($rejectedApproval->step)]);
+        $letter->update(['status' => $letter->usesPublicationWorkflow() ? 'Menunggu Paraf' : $this->waitingStatusForApprovalStep($rejectedApproval->step)]);
 
         ActivityLog::record(
             'letter.approval_resubmitted',
@@ -728,7 +899,7 @@ new class extends Component
         $this->dispatch('notify', message: 'Konsep surat diajukan ulang ke alur paraf.');
     }
 
-    public function approvalSteps(): array
+    public function approvalSteps(?Letter $letter = null): array
     {
         return [
             [
@@ -744,7 +915,7 @@ new class extends Component
                 'sort_order' => 2,
             ],
             [
-                'step' => 'Tanda Tangan Elektronik',
+                'step' => $letter?->usesPublicationWorkflow() ? LetterPublication::SIGNATURE_STEP : 'Tanda Tangan Elektronik',
                 'target_role' => 'Pimpinan MRP',
                 'status' => 'Menunggu',
                 'sort_order' => 3,
@@ -756,8 +927,13 @@ new class extends Component
     {
         $user = auth()->user();
 
-        if (! $user || $approval->status !== 'Menunggu') {
+        if (! $user?->is_active || $approval->status !== 'Menunggu') {
             return false;
+        }
+
+        if ($approval->letter->usesPublicationWorkflow()) {
+            return LetterPublication::canReview($user, $approval, $approval->letter)
+                && $approval->letter->status === (LetterPublication::REVIEW_STAGES[$approval->step] ?? null);
         }
 
         $previousPending = $approval->letter
@@ -770,8 +946,10 @@ new class extends Component
         }
 
         return match ($approval->step) {
-            'Paraf Konsep' => $user->isAdmin() || $user->isDepartmentHead(),
-            'Persetujuan Pimpinan', 'Tanda Tangan Elektronik' => $user->isAdmin() || $user->isLeader(),
+            'Paraf Konsep' => $user->isDepartmentHead() || (! $approval->letter->usesPublicationWorkflow() && $user->isAdmin()),
+            LetterPublication::SIGNATURE_STEP => $user->isLeader(),
+            'Persetujuan Pimpinan' => $approval->letter->usesPublicationWorkflow() ? $user->isLeader() : ($user->isAdmin() || $user->isLeader()),
+            'Tanda Tangan Elektronik' => $user->isAdmin() || $user->isLeader(),
             default => false,
         };
     }
@@ -791,7 +969,7 @@ new class extends Component
         return match ($step) {
             'Paraf Konsep' => 'Menunggu Paraf',
             'Persetujuan Pimpinan' => 'Menunggu Persetujuan',
-            'Tanda Tangan Elektronik' => 'Menunggu Tanda Tangan',
+            LetterPublication::SIGNATURE_STEP, 'Tanda Tangan Elektronik' => 'Menunggu Tanda Tangan',
             default => 'Menunggu Paraf',
         };
     }
@@ -928,6 +1106,7 @@ new class extends Component
         abort_unless($this->canUpdateStatus(), 403);
 
         $letter = Letter::findOrFail($letterId);
+        abort_if($letter->usesPublicationWorkflow(), 422, 'Gunakan tahapan penerbitan untuk mengubah status.');
         $letter->update(['status' => $status]);
 
         if ($letter->canReceiveDisposition() && $letter->dispositions()->exists()) {
@@ -1101,10 +1280,6 @@ new class extends Component
                     <span class="rounded-full bg-rose-500 px-2 py-0.5 text-xs font-bold text-white">{{ $taskCount }}</span>
                 @endif
             </a>
-            <a data-page-link href="{{ route('dashboard', ['view' => 'pelacakan']) }}" class="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-left text-sm font-semibold text-slate-300 transition hover:bg-white/5">
-                <x-icon name="route" class="h-4 w-4" />
-                Pelacakan Surat
-            </a>
 
             @if ($this->canDispose())
                 <button type="button"
@@ -1169,17 +1344,6 @@ new class extends Component
                                placeholder="Cari nomor, agenda, perihal, pihak luar...">
                     </label>
                     <div class="flex flex-wrap gap-2">
-                        @if ($this->canManageLetters())
-                            @php($actionUnit = $unitFilter === 'Semua' ? $this->defaultUnitCode() : $unitFilter)
-                            <button type="button"
-                                    wire:click="openLetterForm('Masuk', '{{ $actionUnit }}')"
-                                    class="btn btn-outline-secondary inline-flex h-10 items-center justify-center rounded-lg border border-slate-200 bg-white px-3 text-sm font-bold text-slate-800 shadow-sm hover:border-teal-600" wire:loading.attr="disabled" wire:target="openLetterForm('Masuk', '{{ $actionUnit }}')"><span class="button-label" wire:loading.remove wire:target="openLetterForm('Masuk', '{{ $actionUnit }}')"><x-icon name="inbox" class="mr-2 h-4 w-4" />
-                                Input Surat Masuk</span><span class="button-progress" wire:loading.inline-flex wire:target="openLetterForm('Masuk', '{{ $actionUnit }}')"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Memproses…</span></span></button>
-                            <button type="button"
-                                    wire:click="openLetterForm('Keluar', '{{ $actionUnit }}')"
-                                    class="btn btn-primary inline-flex h-10 items-center justify-center rounded-lg bg-teal-700 px-3 text-sm font-bold text-white shadow-sm hover:bg-teal-800" wire:loading.attr="disabled" wire:target="openLetterForm('Keluar', '{{ $actionUnit }}')"><span class="button-label" wire:loading.remove wire:target="openLetterForm('Keluar', '{{ $actionUnit }}')"><x-icon name="outbox" class="mr-2 h-4 w-4" />
-                                Input Surat Keluar</span><span class="button-progress" wire:loading.inline-flex wire:target="openLetterForm('Keluar', '{{ $actionUnit }}')"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Memproses…</span></span></button>
-                        @endif
                         <form method="POST" action="{{ route('logout') }}">
                             @csrf
                             <button type="submit" class="btn btn-outline-secondary inline-flex h-10 items-center justify-center rounded-lg border border-slate-200 bg-white px-3 text-sm font-bold text-slate-800 shadow-sm hover:border-rose-500"><span class="button-label"><x-icon name="logout" class="mr-2 h-4 w-4" />
@@ -1229,6 +1393,20 @@ new class extends Component
                         <x-icon name="search" class="h-4 w-4 shrink-0 text-slate-400" />
                         <input wire:model.live.debounce.250ms="search" type="search" class="min-w-0 flex-1 border-0 bg-transparent text-sm outline-none" placeholder="Cari nomor, agenda, perihal..." aria-label="Cari surat">
                     </label>
+                    @if ($this->canManageLetters())
+                        @php
+                            $actionType = $typeFilter === 'Keluar' ? 'Keluar' : 'Masuk';
+                            $actionUnit = $unitFilter === 'Semua' ? $this->defaultUnitCode() : $unitFilter;
+                        @endphp
+                        <button type="button" wire:click="openLetterForm(@js($actionType), @js($actionUnit))"
+                                wire:loading.attr="disabled" wire:target="openLetterForm"
+                                class="btn btn-primary inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-lg px-3 text-sm font-bold">
+                            <x-icon name="plus" class="h-4 w-4" />
+                            <span wire:loading.remove wire:target="openLetterForm">Input Surat</span>
+                            <span wire:loading wire:target="openLetterForm">Memproses…</span>
+                        </button>
+                        <a data-page-link href="{{ route('dashboard', ['publication' => 'ready', 'unit' => $unitFilter]) }}" class="btn btn-outline-secondary inline-flex min-h-10 items-center justify-center px-3">Siap Dicatat</a>
+                    @endif
                 </div>
                 <div class="grid gap-3 border-b border-slate-200 px-5 py-4 sm:grid-cols-2">
                     <label class="grid gap-1 text-xs font-semibold text-slate-500">Jenis Surat<select wire:model.live="typeFilter" class="form-select min-h-10 text-sm">@foreach (['Semua', 'Masuk', 'Keluar'] as $filter)<option value="{{ $filter }}">{{ $filter === 'Semua' ? 'Semua Jenis Surat' : 'Surat '.$filter }}</option>@endforeach</select></label>
@@ -1239,7 +1417,7 @@ new class extends Component
                     <label class="grid gap-1 text-xs font-bold uppercase text-slate-500">
                         Status
                         <select wire:model.live="statusFilter" class="form-select min-h-10 rounded-lg border border-slate-200 bg-white px-3 text-sm font-semibold normal-case text-slate-900">
-                            @foreach (['Semua', 'Baru', 'Disposisi Pimpinan', 'Diproses', 'Menunggu Paraf', 'Menunggu Persetujuan', 'Menunggu Tanda Tangan', 'Revisi Konsep', 'Selesai'] as $status)
+                            @foreach (['Semua', 'Konsep', 'Menunggu Paraf', 'Menunggu Persetujuan', 'Menunggu Tanda Tangan', 'Revisi Konsep', 'Siap Dicatat', 'Terbit', 'Terkirim', 'Diarsipkan', 'Batal', 'Baru', 'Disposisi Pimpinan', 'Diproses', 'Selesai'] as $status)
                                 <option value="{{ $status }}">{{ $status }}</option>
                             @endforeach
                         </select>
@@ -1273,7 +1451,19 @@ new class extends Component
                     </div>
                 </div>
 
-                <div class="overflow-x-auto">
+                <div class="grid gap-2 p-3 md:hidden">
+                    @forelse ($letters as $letter)
+                        <article wire:key="mobile-letter-{{ $letter->id }}" class="min-w-0 rounded-lg border border-slate-200 p-3 text-sm">
+                            <p class="break-all font-bold">{{ $letter->number }}</p>
+                            <p class="break-words">{{ $letter->subject }}</p>
+                            <p class="text-slate-600">{{ $letter->letter_date->translatedFormat('d M Y') }} · {{ $letter->status }}</p>
+                            <button type="button" wire:click="openDetailModal({{ $letter->id }})" class="btn btn-outline-secondary mt-2">Detail</button>
+                        </article>
+                    @empty
+                        <p class="p-3 text-sm text-slate-600">Belum ada surat pada filter ini.</p>
+                    @endforelse
+                </div>
+                <div class="hidden overflow-x-auto md:block">
                     <table class="table table-hover min-w-[760px] w-full text-left text-sm">
                         <caption class="sr-only">Daftar surat dengan dropdown detail dan tindakan sesuai role.</caption>
                         <thead><tr><th scope="col" class="px-5 py-3">Nomor Surat</th><th scope="col" class="px-5 py-3">Perihal</th><th scope="col" class="px-5 py-3">Jenis / Unit</th><th scope="col" class="px-5 py-3">Status</th><th scope="col" class="px-5 py-3 text-right">Detail</th></tr></thead>
@@ -1297,14 +1487,14 @@ new class extends Component
                                             </dl>
                                             <div class="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-200 pt-4">
                                                 <button type="button" wire:click="openDetailModal({{ $letter->id }})" wire:loading.attr="disabled" wire:target="openDetailModal({{ $letter->id }})" class="btn btn-primary inline-flex items-center gap-2 px-3 py-2 text-xs font-semibold"><x-icon name="eye" class="h-4 w-4" />Buka Detail Surat<span wire:loading.inline-block wire:target="openDetailModal({{ $letter->id }})" class="spinner-border spinner-border-sm" aria-hidden="true"></span></button>
-                                                @if ($this->canEditLetters())
+                                                @if ($this->canEditLetters() && $letter->canEditContent())
                                                     <button type="button" wire:click="openEditLetterForm({{ $letter->id }})" wire:loading.attr="disabled" wire:target="openEditLetterForm({{ $letter->id }})" class="btn btn-outline-secondary px-3 py-2 text-xs font-semibold">Edit Surat<span wire:loading.inline-block wire:target="openEditLetterForm({{ $letter->id }})" class="spinner-border spinner-border-sm" aria-hidden="true"></span></button>
                                                 @endif
                                                 @if ($this->canDispose() && $letter->canReceiveDisposition())
                                                     <button type="button" wire:click="openDispositionForm({{ $letter->id }})" wire:loading.attr="disabled" wire:target="openDispositionForm({{ $letter->id }})" class="btn btn-outline-secondary px-3 py-2 text-xs font-semibold">Disposisi<span wire:loading.inline-block wire:target="openDispositionForm({{ $letter->id }})" class="spinner-border spinner-border-sm" aria-hidden="true"></span></button>
                                                 @endif
-                                                @if ($this->canDeleteLetters())
-                                                    <button type="button" wire:click="deleteLetter({{ $letter->id }})" wire:confirm="Hapus surat ini beserta dokumennya?" wire:loading.attr="disabled" wire:target="deleteLetter({{ $letter->id }})" class="btn btn-outline-danger px-3 py-2 text-xs font-semibold">Hapus Surat<span wire:loading.inline-block wire:target="deleteLetter({{ $letter->id }})" class="spinner-border spinner-border-sm" aria-hidden="true"></span></button>
+                                                @if ($this->canDeleteLetters() && ! $letter->usesPublicationWorkflow())
+                                                    <button type="button" wire:click="deleteLetter({{ $letter->id }})" wire:confirm="{{ DailyNumbering::issued('letter', $letter->number) ? 'Batalkan surat ini?' : 'Hapus surat ini beserta dokumennya?' }}" wire:loading.attr="disabled" wire:target="deleteLetter({{ $letter->id }})" class="btn btn-outline-danger px-3 py-2 text-xs font-semibold">{{ DailyNumbering::issued('letter', $letter->number) ? 'Batalkan Surat' : 'Hapus Surat' }}<span wire:loading.inline-block wire:target="deleteLetter({{ $letter->id }})" class="spinner-border spinner-border-sm" aria-hidden="true"></span></button>
                                                 @endif
                                             </div>
                                         </div>
@@ -1331,7 +1521,7 @@ new class extends Component
                     <div class="flex items-start justify-between gap-4 border-b border-slate-200 p-6">
                         <div>
                             <p class="text-xs font-bold uppercase text-teal-700">{{ $selectedLetter->unit_code }} | {{ $selectedLetter->type }}</p>
-                            <h2 class="mt-1 text-xl font-bold">Detail Surat</h2>
+                            <h2 class="mt-1 text-xl font-bold">{{ $selectedLetter->isDecision() ? 'Detail SK' : 'Detail Surat' }}</h2>
                             <p class="mt-1 text-sm text-slate-500">{{ $selectedLetter->number }}</p>
                         </div>
                         <button type="button" wire:click="$set('showDetailModal', false)" class="btn grid h-10 w-10 place-items-center rounded-lg bg-slate-100 text-xl font-bold" wire:loading.attr="disabled" wire:target="$set('showDetailModal', false)"><span class="button-label" wire:loading.remove wire:target="$set('showDetailModal', false)">×</span><span class="button-progress" wire:loading.inline-flex wire:target="$set('showDetailModal', false)"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Memproses…</span></span></button>
@@ -1348,14 +1538,18 @@ new class extends Component
                                 </span>
                             @endif
                         </div>
-                        @if (($this->canDispose() && $selectedLetter->canReceiveDisposition()) || $this->canEditLetters() || $this->canDeleteLetters() || $selectedLetter->file_path || ($selectedLetter->type === 'Keluar' && $selectedLetter->outgoing_body))
                             <div class="rounded-lg border border-slate-200 bg-slate-50 p-4">
                                 <div class="text-sm font-bold text-slate-700">Aksi Surat</div>
                                 <div class="mt-3 flex flex-wrap gap-2">
+                                    <a data-page-link href="{{ route('dashboard', ['view' => 'pelacakan', 'letter' => $selectedLetter->id]) }}"
+                                       class="btn btn-outline-secondary inline-flex min-h-10 items-center gap-2 rounded-lg px-4 text-sm font-bold">
+                                        <x-icon name="route" class="h-4 w-4" />
+                                        Riwayat / Pelacakan
+                                    </a>
                                     @if ($this->canDispose() && $selectedLetter->canReceiveDisposition())
                                         <button type="button" wire:click="openDispositionForm({{ $selectedLetter->id }})" class="btn btn-primary min-h-10 rounded-lg bg-teal-700 px-4 text-sm font-bold text-white hover:bg-teal-800" wire:loading.attr="disabled" wire:target="openDispositionForm({{ $selectedLetter->id }})"><span class="button-label" wire:loading.remove wire:target="openDispositionForm({{ $selectedLetter->id }})">Disposisi</span><span class="button-progress" wire:loading.inline-flex wire:target="openDispositionForm({{ $selectedLetter->id }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Memproses…</span></span></button>
                                     @endif
-                                    @if ($this->canEditLetters())
+                                    @if ($this->canEditLetters() && $selectedLetter->canEditContent())
                                         <button type="button" wire:click="openEditLetterForm({{ $selectedLetter->id }})" class="btn btn-outline-secondary min-h-10 rounded-lg border border-slate-200 bg-white px-4 text-sm font-bold hover:border-teal-600" wire:loading.attr="disabled" wire:target="openEditLetterForm({{ $selectedLetter->id }})"><span class="button-label" wire:loading.remove wire:target="openEditLetterForm({{ $selectedLetter->id }})">Edit Surat</span><span class="button-progress" wire:loading.inline-flex wire:target="openEditLetterForm({{ $selectedLetter->id }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Memproses…</span></span></button>
                                     @endif
                                     @if ($selectedLetter->file_path)
@@ -1366,11 +1560,98 @@ new class extends Component
                                         <a href="{{ route('letters.template.pdf', $selectedLetter) }}" target="_blank" class="inline-flex min-h-10 items-center justify-center rounded-lg border border-slate-200 bg-white px-4 text-sm font-bold hover:border-teal-600">Preview / PDF</a>
                                         <a href="{{ route('letters.template.docx', $selectedLetter) }}" class="inline-flex min-h-10 items-center justify-center rounded-lg border border-slate-200 bg-white px-4 text-sm font-bold hover:border-teal-600">Export DOCX</a>
                                     @endif
-                                    @if ($this->canDeleteLetters())
-                                        <button type="button" wire:click="deleteLetter({{ $selectedLetter->id }})" wire:confirm="Hapus surat ini? Data dan dokumen terkait akan ikut dihapus." class="btn btn-outline-danger min-h-10 rounded-lg border border-rose-200 bg-white px-4 text-sm font-bold text-rose-700 hover:border-rose-500" wire:loading.attr="disabled" wire:target="deleteLetter({{ $selectedLetter->id }})"><span class="button-label" wire:loading.remove wire:target="deleteLetter({{ $selectedLetter->id }})">Hapus Surat</span><span class="button-progress" wire:loading.inline-flex wire:target="deleteLetter({{ $selectedLetter->id }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Menghapus…</span></span></button>
+                                    @if ($this->canDeleteLetters() && ! $selectedLetter->usesPublicationWorkflow())
+                                        <button type="button" wire:click="deleteLetter({{ $selectedLetter->id }})" wire:confirm="{{ DailyNumbering::issued('letter', $selectedLetter->number) ? 'Batalkan surat ini?' : 'Hapus surat ini? Data dan dokumen terkait akan ikut dihapus.' }}" class="btn btn-outline-danger min-h-10 rounded-lg border border-rose-200 bg-white px-4 text-sm font-bold text-rose-700 hover:border-rose-500" wire:loading.attr="disabled" wire:target="deleteLetter({{ $selectedLetter->id }})"><span class="button-label" wire:loading.remove wire:target="deleteLetter({{ $selectedLetter->id }})">{{ DailyNumbering::issued('letter', $selectedLetter->number) ? 'Batalkan Surat' : 'Hapus Surat' }}</span><span class="button-progress" wire:loading.inline-flex wire:target="deleteLetter({{ $selectedLetter->id }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Menghapus…</span></span></button>
                                     @endif
                                 </div>
                             </div>
+
+                        @if ($selectedLetter->usesPublicationWorkflow())
+                            <section class="space-y-3 rounded-lg border border-slate-200 p-4" aria-label="Penerbitan Surat">
+                                <h3 class="font-bold">Penerbitan Surat</h3>
+                                <p class="text-sm">ID konsep {{ $selectedLetter->publication['concept_reference'] }}</p>
+                                @if ($selectedLetter->isDecision() && $selectedLetter->signer_name)
+                                    <p class="text-sm">Pejabat penandatangan {{ $selectedLetter->signer_name }}</p>
+                                @endif
+                                @php($signatureApproval = $selectedLetter->approvals->firstWhere('step', LetterPublication::SIGNATURE_STEP))
+                                @if ($selectedLetter->status === 'Menunggu Tanda Tangan' && $signatureApproval && $this->canActOnApproval($signatureApproval))
+                                    <button type="button" class="btn btn-primary" wire:click="approveLetterStep({{ $signatureApproval->id }})"
+                                            wire:loading.attr="disabled" wire:target="approveLetterStep"
+                                            wire:confirm="Apakah naskah ini sudah Anda tandatangani secara basah?">
+                                        Konfirmasi Tanda Tangan Basah
+                                    </button>
+                                @elseif ($selectedLetter->status === 'Menunggu Tanda Tangan')
+                                    <p class="text-sm text-slate-600">Menunggu konfirmasi tanda tangan basah dari Pimpinan MRP.</p>
+                                @elseif (in_array($selectedLetter->status, ['Menunggu Paraf', 'Menunggu Persetujuan'], true))
+                                    <p class="text-sm text-slate-600">Konfirmasi tanda tangan tersedia untuk Pimpinan MRP setelah paraf dan persetujuan selesai.</p>
+                                @endif
+                                @if ($sent = $selectedLetter->publication['dispatch'] ?? null)
+                                    <p class="text-sm">Terkirim {{ $sent['date'] }} kepada {{ $sent['recipient'] }} melalui {{ $sent['method'] }}.</p>
+                                @endif
+                                @if (isset($selectedLetter->publication['final_document']))
+                                    <a class="btn btn-outline-secondary" href="{{ route('letters.publication.file', [$selectedLetter, 'final_document']) }}">Naskah Final</a>
+                                    @if (isset($selectedLetter->publication['dispatch_proof']))
+                                        <a class="btn btn-outline-secondary" href="{{ route('letters.publication.file', [$selectedLetter, 'dispatch_proof']) }}">Bukti Kirim</a>
+                                    @endif
+                                @endif
+                                @if ($reason = $selectedLetter->publication['cancellation_reason'] ?? null)
+                                    <p class="text-sm">Alasan pembatalan {{ $reason }}</p>
+                                @endif
+                                @if ($this->canManageLetters())
+                                    @if ($selectedLetter->status === 'Siap Dicatat')
+                                        <form wire:submit="issueOfficialNumber({{ $selectedLetter->id }})" wire:confirm="Catat nomor resmi untuk naskah yang sudah ditandatangani?" class="grid gap-2">
+                                            @php($suggestedNumber = LetterPublication::suggestedNumber($selectedLetter))
+                                            <label class="grid gap-1 text-sm font-semibold">
+                                                Nomor resmi
+                                                <input class="form-control" type="text" wire:model="officialNumber" maxlength="100"
+                                                       placeholder="{{ $suggestedNumber ?? 'Masukkan nomor resmi' }}" aria-describedby="official-number-help">
+                                            </label>
+                                            <p id="official-number-help" class="text-sm text-slate-600">Kosongkan untuk memakai nomor otomatis, atau isi nomor resmi yang akan dicatat.</p>
+                                            <div class="flex flex-wrap gap-2">
+                                                @if ($suggestedNumber)
+                                                    <button type="button" class="btn btn-outline-secondary" wire:click="fillSuggestedOfficialNumber({{ $selectedLetter->id }})">Salin Saran untuk Diedit</button>
+                                                @endif
+                                                <button type="submit" class="btn btn-primary" wire:loading.attr="disabled" wire:target="issueOfficialNumber">Catat Nomor Resmi</button>
+                                            </div>
+                                        </form>
+                                    @elseif ($selectedLetter->status === 'Terbit')
+                                        @if ($selectedLetter->isDecision())
+                                            <form wire:submit="archivePublication({{ $selectedLetter->id }})" class="grid gap-2">
+                                                <label>Lokasi arsip <input class="form-control" wire:model="publicationArchiveLocation" required></label>
+                                                @error('publicationArchiveLocation') <span class="text-sm text-rose-700">{{ $message }}</span> @enderror
+                                                <label>Naskah final SK <input class="form-control" type="file" accept=".pdf,.jpg,.jpeg,.png" wire:model="publicationDocument" required></label>
+                                                @error('publicationDocument') <span class="text-sm text-rose-700">{{ $message }}</span> @enderror
+                                                <button class="btn btn-outline-secondary" type="submit" wire:loading.attr="disabled">Arsipkan SK Langsung</button>
+                                            </form>
+                                        @endif
+                                        <form wire:submit="recordPublicationDispatch({{ $selectedLetter->id }})" class="grid gap-2">
+                                            <label>Tanggal kirim <input class="form-control" type="date" wire:model="dispatchDate" required></label>
+                                            @error('dispatchDate') <span class="text-sm text-rose-700">{{ $message }}</span> @enderror
+                                            <label>Penerima <input class="form-control" wire:model="dispatchRecipient" required></label>
+                                            @error('dispatchRecipient') <span class="text-sm text-rose-700">{{ $message }}</span> @enderror
+                                            <label>Cara pengiriman <input class="form-control" wire:model="dispatchMethod" required></label>
+                                            @error('dispatchMethod') <span class="text-sm text-rose-700">{{ $message }}</span> @enderror
+                                            <label>Naskah final bertanda tangan dan bernomor resmi <input class="form-control" type="file" accept=".pdf,.jpg,.jpeg,.png" wire:model="publicationDocument" required></label>
+                                            @error('publicationDocument') <span class="text-sm text-rose-700">{{ $message }}</span> @enderror
+                                            <label>Bukti kirim (opsional) <input class="form-control" type="file" accept=".pdf,.jpg,.jpeg,.png" wire:model="dispatchProof"></label>
+                                            @error('dispatchProof') <span class="text-sm text-rose-700">{{ $message }}</span> @enderror
+                                            <button class="btn btn-primary" type="submit" wire:loading.attr="disabled">Catat Pengiriman</button>
+                                        </form>
+                                        <form wire:submit="cancelPublication({{ $selectedLetter->id }})" class="grid gap-2">
+                                            <label>Alasan pembatalan <input class="form-control" wire:model="cancellationReason" required></label>
+                                            @error('cancellationReason') <span class="text-sm text-rose-700">{{ $message }}</span> @enderror
+                                            <button class="btn btn-outline-danger" type="submit" wire:loading.attr="disabled" wire:confirm="Batalkan penerbitan dan pertahankan nomor resmi di register?">Batalkan Penerbitan</button>
+                                        </form>
+                                    @elseif ($selectedLetter->status === 'Terkirim')
+                                        <form wire:submit="archivePublication({{ $selectedLetter->id }})" class="grid gap-2">
+                                            <label>Lokasi arsip <input class="form-control" wire:model="publicationArchiveLocation" required></label>
+                                            @error('publicationArchiveLocation') <span class="text-sm text-rose-700">{{ $message }}</span> @enderror
+                                            <button class="btn btn-primary" type="submit" wire:loading.attr="disabled">Arsipkan Surat</button>
+                                        </form>
+                                    @endif
+                                @endif
+                                @error('publicationAction') <p class="text-sm text-rose-700">{{ $message }}</p> @enderror
+                            </section>
                         @endif
 
                         <div class="grid gap-4 sm:grid-cols-2">
@@ -1476,12 +1757,12 @@ new class extends Component
                             <div class="rounded-lg border border-slate-200 bg-white p-4">
                                 <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                                     <div>
-                                        <h3 class="font-bold">Paraf dan Tanda Tangan Elektronik</h3>
+                                        <h3 class="font-bold">Paraf, Persetujuan, dan Tanda Tangan</h3>
                                         <p class="text-sm text-slate-500">Alur formal konsep surat keluar sebelum dokumen dinyatakan selesai.</p>
                                     </div>
                                     @if ($this->canManageLetters())
                                         @if ($selectedLetter->approvals->isEmpty())
-                                            <button type="button" wire:click="startSignatureWorkflow({{ $selectedLetter->id }})" class="btn btn-primary min-h-10 rounded-lg bg-teal-700 px-4 text-sm font-bold text-white hover:bg-teal-800" wire:loading.attr="disabled" wire:target="startSignatureWorkflow({{ $selectedLetter->id }})"><span class="button-label" wire:loading.remove wire:target="startSignatureWorkflow({{ $selectedLetter->id }})">Mulai Alur</span><span class="button-progress" wire:loading.inline-flex wire:target="startSignatureWorkflow({{ $selectedLetter->id }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Menyimpan…</span></span></button>
+                                            <button type="button" wire:click="startSignatureWorkflow({{ $selectedLetter->id }})" class="btn btn-primary min-h-10 rounded-lg bg-teal-700 px-4 text-sm font-bold text-white hover:bg-teal-800" wire:loading.attr="disabled" wire:target="startSignatureWorkflow({{ $selectedLetter->id }})"><span class="button-label" wire:loading.remove wire:target="startSignatureWorkflow({{ $selectedLetter->id }})">Ajukan Pemeriksaan</span><span class="button-progress" wire:loading.inline-flex wire:target="startSignatureWorkflow({{ $selectedLetter->id }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Menyimpan…</span></span></button>
                                         @elseif ($selectedLetter->approvals->contains('status', 'Ditolak'))
                                             <button type="button" wire:click="resubmitApprovalWorkflow({{ $selectedLetter->id }})" class="btn btn-primary min-h-10 rounded-lg bg-teal-700 px-4 text-sm font-bold text-white hover:bg-teal-800" wire:loading.attr="disabled" wire:target="resubmitApprovalWorkflow({{ $selectedLetter->id }})"><span class="button-label" wire:loading.remove wire:target="resubmitApprovalWorkflow({{ $selectedLetter->id }})">Ajukan Ulang</span><span class="button-progress" wire:loading.inline-flex wire:target="resubmitApprovalWorkflow({{ $selectedLetter->id }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Menyimpan…</span></span></button>
                                         @endif
@@ -1509,6 +1790,7 @@ new class extends Component
                                                 <div class="flex flex-wrap items-center gap-2">
                                                     <span class="rounded-full px-2.5 py-1 text-xs font-bold ring-1 {{ $this->statusClass($approval->status) }}">{{ $approval->status }}</span>
                                                     @if ($this->canActOnApproval($approval))
+                                                        @if ($approval->step !== LetterPublication::SIGNATURE_STEP)
                                                         @php($actionLabel = match ($approval->step) {
                                                             'Paraf Konsep' => 'Paraf',
                                                             'Persetujuan Pimpinan' => 'Setujui',
@@ -1516,6 +1798,7 @@ new class extends Component
                                                             default => 'Proses',
                                                         })
                                                         <button type="button" wire:click="approveLetterStep({{ $approval->id }})" class="btn btn-primary rounded-lg bg-teal-700 px-3 py-1.5 text-sm font-bold text-white hover:bg-teal-800" wire:loading.attr="disabled" wire:target="approveLetterStep({{ $approval->id }})"><span class="button-label" wire:loading.remove wire:target="approveLetterStep({{ $approval->id }})">{{ $actionLabel }}</span><span class="button-progress" wire:loading.inline-flex wire:target="approveLetterStep({{ $approval->id }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Menyimpan…</span></span></button>
+                                                        @endif
                                                         <button type="button" wire:click="openApprovalRevisionModal({{ $approval->id }})" class="btn btn-outline-danger rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-sm font-bold text-rose-700 hover:bg-rose-50" wire:loading.attr="disabled" wire:target="openApprovalRevisionModal({{ $approval->id }})"><span class="button-label" wire:loading.remove wire:target="openApprovalRevisionModal({{ $approval->id }})">Revisi / Tolak</span><span class="button-progress" wire:loading.inline-flex wire:target="openApprovalRevisionModal({{ $approval->id }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Memproses…</span></span></button>
                                                     @endif
                                                 </div>
@@ -1555,7 +1838,7 @@ new class extends Component
                             </div>
                         </div>
 
-                        @if ($selectedLetter->type === 'Keluar' && $this->canManageLetters())
+                        @if ($selectedLetter->type === 'Keluar' && $this->canManageLetters() && $selectedLetter->canEditContent())
                             <form wire:submit="uploadOutgoingDocument({{ $selectedLetter->id }})" class="rounded-lg border border-dashed border-slate-300 bg-slate-50 p-4">
                                 <div class="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
                                     <label class="grid gap-1 text-sm font-bold text-slate-600">
@@ -1641,7 +1924,7 @@ new class extends Component
                             </div>
                         </div>
 
-                        @if ($this->canUpdateStatus())
+                        @if ($this->canUpdateStatus() && ! $selectedLetter->usesPublicationWorkflow())
                             <div class="flex flex-col gap-2 border-t border-slate-200 pt-5 sm:flex-row sm:justify-end">
                                 <select wire:change="updateStatus({{ $selectedLetter->id }}, $event.target.value)" class="form-select min-h-11 rounded-lg border border-slate-200 bg-white px-3 text-sm font-semibold">
                                     @foreach (['Baru', 'Disposisi Pimpinan', 'Diproses', 'Menunggu Paraf', 'Menunggu Persetujuan', 'Menunggu Tanda Tangan', 'Revisi Konsep', 'Selesai'] as $status)
@@ -1662,7 +1945,9 @@ new class extends Component
                     <div class="flex items-start justify-between gap-4">
                         <div>
                             <p class="text-xs font-bold uppercase text-teal-700">Pencatatan Dokumen</p>
-                            <h2 class="mt-1 text-xl font-bold">{{ $editingLetterId ? 'Edit Surat' : 'Catat Surat Baru' }}</h2>
+                            <h2 class="mt-1 text-xl font-bold">
+                                {{ $draftRegister === 'sk' ? ($editingLetterId ? 'Edit Konsep SK' : 'Input SK') : ($editingLetterId ? 'Edit Surat' : 'Catat Surat Baru') }}
+                            </h2>
                         </div>
                         <button type="button" wire:click="$set('showLetterForm', false)" class="btn grid h-10 w-10 place-items-center rounded-lg bg-slate-100 text-xl font-bold" wire:loading.attr="disabled" wire:target="$set('showLetterForm', false)"><span class="button-label" wire:loading.remove wire:target="$set('showLetterForm', false)">×</span><span class="button-progress" wire:loading.inline-flex wire:target="$set('showLetterForm', false)"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Memproses…</span></span></button>
                     </div>
@@ -1670,7 +1955,7 @@ new class extends Component
                     <div class="mt-5 grid gap-4 sm:grid-cols-2">
                         <label class="grid gap-1 text-sm font-bold text-slate-600">
                             Jenis Surat
-                            <select wire:model.live="type" class="form-select min-h-11 rounded-lg border border-slate-200 px-3 text-slate-950">
+                            <select wire:model.live="type" @disabled($draftRegister === 'sk') class="form-select min-h-11 rounded-lg border border-slate-200 px-3 text-slate-950">
                                 <option>Masuk</option>
                                 <option>Keluar</option>
                             </select>
@@ -1695,7 +1980,7 @@ new class extends Component
                             <span class="text-xs font-normal text-slate-500">Untuk surat keluar, kode ini dipakai sebagai kode awal nomor surat otomatis.</span>
                             @error('classificationCode') <span class="text-xs text-rose-600">{{ $message }}</span> @enderror
                         </label>
-                        @if ($type === 'Keluar')
+                        @if ($type === 'Keluar' && $draftRegister !== 'sk')
                             <div class="grid gap-3 rounded-lg border border-slate-200 bg-slate-50 p-4 sm:col-span-2">
                                 <div class="font-bold text-slate-800">Pilih Cara Membuat Surat Keluar</div>
                                 <div class="grid gap-3 sm:grid-cols-2">
@@ -1755,12 +2040,16 @@ new class extends Component
                         @endif
                         <label class="grid gap-1 text-sm font-bold text-slate-600">
                             Tanggal Surat
-                            <input wire:model="letterDate" type="date" class="form-control min-h-11 rounded-lg border border-slate-200 px-3 text-slate-950">
+                            <input wire:model.live="letterDate" type="date" class="form-control min-h-11 rounded-lg border border-slate-200 px-3 text-slate-950">
                             @error('letterDate') <span class="text-xs text-rose-600">{{ $message }}</span> @enderror
                         </label>
                         <label class="grid gap-1 text-sm font-bold text-slate-600">
                             Nomor Surat
-                            <input wire:model="number" type="text" class="form-control min-h-11 rounded-lg border border-slate-200 px-3 text-slate-950" placeholder="Otomatis untuk surat keluar">
+                            @if ($type === 'Keluar' && ! $editingLetterId)
+                                <span>Nomor resmi dicatat oleh tata usaha setelah surat ditandatangani.</span>
+                            @else
+                                <input wire:model="number" type="text" @readonly($type === 'Keluar') class="form-control min-h-11 rounded-lg border border-slate-200 px-3 text-slate-950">
+                            @endif
                             @error('number') <span class="text-xs text-rose-600">{{ $message }}</span> @enderror
                         </label>
                         <label class="grid gap-1 text-sm font-bold text-slate-600">
@@ -1769,7 +2058,7 @@ new class extends Component
                             @error('externalParty') <span class="text-xs text-rose-600">{{ $message }}</span> @enderror
                         </label>
                         <label class="grid gap-1 text-sm font-bold text-slate-600 sm:col-span-2">
-                            Perihal
+                            {{ $draftRegister === 'sk' ? 'Tentang SK' : 'Perihal' }}
                             <input wire:model="subject" type="text" class="form-control min-h-11 rounded-lg border border-slate-200 px-3 text-slate-950" placeholder="Ringkasan perihal surat">
                             @error('subject') <span class="text-xs text-rose-600">{{ $message }}</span> @enderror
                         </label>
@@ -1810,7 +2099,17 @@ new class extends Component
                                 @error('archiveNotes') <span class="text-xs text-rose-600">{{ $message }}</span> @enderror
                             </label>
                         </div>
-                        @if ($type === 'Keluar' && $outgoingInputMode === 'template')
+                        @if ($draftRegister === 'sk')
+                            <label class="grid gap-1 text-sm font-semibold">Pejabat penandatangan
+                                <select wire:model="decisionSigner" class="form-select" required>
+                                    <option value="">Pilih Pimpinan MRP</option>
+                                    @foreach (User::where('role', 'Pimpinan MRP')->where('is_active', true)->orderBy('name')->get(['id', 'name']) as $signer)
+                                        <option value="{{ $signer->id }}">{{ $signer->name }}</option>
+                                    @endforeach
+                                </select>
+                                @error('decisionSigner') <span class="text-sm text-rose-700">{{ $message }}</span> @enderror
+                            </label>
+                        @elseif ($type === 'Keluar' && $outgoingInputMode === 'template')
                             <div class="grid gap-4 rounded-lg border border-teal-100 bg-teal-50 p-4 sm:col-span-2">
                                 <div>
                                     <div class="font-bold text-slate-800">Template Surat Keluar</div>
@@ -1836,10 +2135,10 @@ new class extends Component
                             </div>
                         @endif
                         <label class="grid gap-1 rounded-lg border border-dashed border-slate-300 bg-slate-50 p-4 text-sm font-bold text-slate-600 sm:col-span-2">
-                            {{ $type === 'Keluar' && $outgoingInputMode === 'upload' ? 'Upload Surat Jadi' : 'File Surat Utama' }}
+                            {{ $draftRegister === 'sk' ? 'Draf SK (opsional)' : ($type === 'Keluar' && $outgoingInputMode === 'upload' ? 'Upload Surat Jadi' : 'File Surat Utama') }}
                             <input wire:model="document" type="file" accept=".pdf,.jpg,.jpeg,.png" class="form-control rounded-lg border border-slate-200 bg-white p-2 text-slate-950">
                             <span class="text-xs font-normal text-slate-500">
-                                PDF, JPG, JPEG, atau PNG. Maksimal 5 MB. {{ $type === 'Keluar' && $outgoingInputMode === 'upload' ? 'Wajib untuk mode upload surat jadi.' : '' }}
+                                PDF, JPG, JPEG, atau PNG. Maksimal 5 MB. {{ $type === 'Keluar' && $outgoingInputMode === 'upload' && $draftRegister !== 'sk' ? 'Wajib untuk mode upload surat jadi.' : '' }}
                             </span>
                             @if ($editingLetter?->file_path)
                                 <div class="rounded-lg bg-white p-3 text-xs font-normal text-slate-600 ring-1 ring-slate-200">
@@ -1879,7 +2178,7 @@ new class extends Component
 
                     <div class="mt-6 flex justify-end gap-2">
                         <button type="button" wire:click="$set('showLetterForm', false)" class="btn btn-outline-secondary min-h-11 rounded-lg border border-slate-200 px-4 text-sm font-bold" wire:loading.attr="disabled" wire:target="$set('showLetterForm', false)"><span class="button-label" wire:loading.remove wire:target="$set('showLetterForm', false)">Batal</span><span class="button-progress" wire:loading.inline-flex wire:target="$set('showLetterForm', false)"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Memproses…</span></span></button>
-                        <button type="submit" class="btn btn-primary min-h-11 rounded-lg bg-teal-700 px-4 text-sm font-bold text-white hover:bg-teal-800" wire:loading.attr="disabled" wire:target="saveLetter"><span class="button-label" wire:loading.remove wire:target="saveLetter">{{ $editingLetterId ? 'Simpan Perubahan' : 'Simpan Surat' }}</span><span class="button-progress" wire:loading.inline-flex wire:target="saveLetter"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Menyimpan…</span></span></button>
+                        <button type="submit" class="btn btn-primary min-h-11 rounded-lg bg-teal-700 px-4 text-sm font-bold text-white hover:bg-teal-800" wire:loading.attr="disabled" wire:target="saveLetter"><span class="button-label" wire:loading.remove wire:target="saveLetter">{{ $editingLetterId ? 'Simpan Perubahan' : ($type === 'Keluar' ? 'Simpan Konsep' : 'Simpan Surat') }}</span><span class="button-progress" wire:loading.inline-flex wire:target="saveLetter"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Menyimpan…</span></span></button>
                     </div>
                 </form>
             </div>

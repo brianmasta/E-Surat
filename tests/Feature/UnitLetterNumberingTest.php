@@ -44,13 +44,12 @@ class UnitLetterNumberingTest extends TestCase
             'letter_date' => now()->toDateString(), 'status' => 'Selesai',
         ]);
 
-        Livewire::test('dashboard')
-            ->call('openLetterForm', 'Keluar', 'UNIT-A')->assertSet('number', '800/042/UNIT-A')
-            ->set('unitCode', 'UNIT-B')->assertSet('number', '800/008/UNIT-B')
-            ->set('unitCode', 'UNIT-C')->assertSet('number', '800/001/UNIT-C');
+        $this->assertSame('800/042/UNIT-A', LetterNumbering::nextLetterNumber('UNIT-A'));
+        $this->assertSame('800/008/UNIT-B', LetterNumbering::nextLetterNumber('UNIT-B'));
+        $this->assertSame('800/001/UNIT-C', LetterNumbering::nextLetterNumber('UNIT-C'));
     }
 
-    public function test_saving_a_letter_only_advances_its_unit_even_when_the_number_jumps(): void
+    public function test_saving_an_outgoing_draft_does_not_advance_the_unit_counter(): void
     {
         Livewire::test('dashboard')
             ->call('openLetterForm', 'Keluar', 'UNIT-B')
@@ -58,12 +57,23 @@ class UnitLetterNumberingTest extends TestCase
             ->set('subject', 'Nomor lompat unit B')->set('externalParty', 'Instansi')
             ->call('saveLetter')->assertHasNoErrors();
 
-        $this->assertSame('800/051/UNIT-B', LetterNumbering::nextLetterNumber('UNIT-B'));
+        $this->assertSame('800/001/UNIT-B', LetterNumbering::nextLetterNumber('UNIT-B'));
+        $letter = Letter::where('subject', 'Nomor lompat unit B')->firstOrFail();
+        $this->assertSame('Konsep', $letter->status);
+        $this->assertStringStartsWith('KONSEP-', $letter->number);
         $this->assertSame('800/042/UNIT-A', LetterNumbering::nextLetterNumber('UNIT-A'));
         $this->assertSame('800/001/UNIT-C', LetterNumbering::nextLetterNumber('UNIT-C'));
 
         LetterNumbering::advanceNextLetterSequence('800/003/UNIT-B', 'UNIT-B');
-        $this->assertSame('800/051/UNIT-B', LetterNumbering::nextLetterNumber('UNIT-B'));
+        $this->assertSame('800/004/UNIT-B', LetterNumbering::nextLetterNumber('UNIT-B'));
+
+        $letter->update(['status' => 'Siap Dicatat', 'classification_code' => '000']);
+        Livewire::test('dashboard')->call('openDetailModal', $letter->id)->call('issueOfficialNumber', $letter->id)
+            ->assertHasNoErrors()
+            ->set('cancellationReason', 'Naskah ditarik sebelum dikirim')
+            ->call('cancelPublication', $letter->id)->assertHasNoErrors();
+        $this->assertDatabaseHas('letters', ['id' => $letter->id, 'number' => '000/004/UNIT-B', 'status' => 'Batal']);
+        $this->assertSame('800/005/UNIT-B', LetterNumbering::nextLetterNumber('UNIT-B'));
     }
 
     public function test_settings_can_change_each_unit_counter_independently(): void
@@ -98,21 +108,21 @@ class UnitLetterNumberingTest extends TestCase
     public function test_mobile_creation_and_number_monitoring_use_independent_counters(): void
     {
         $this->actingAs(User::where('role', 'Admin Sekretariat')->firstOrFail(), 'sanctum');
-        foreach (['UNIT-A' => '800/042/UNIT-A', 'UNIT-B' => '800/001/UNIT-B'] as $unit => $number) {
+        foreach (['UNIT-A', 'UNIT-B'] as $unit) {
             $this->postJson('/api/mobile/letters', [
                 'type' => 'Keluar', 'unit_code' => $unit, 'subject' => 'Surat '.$unit,
                 'external_party' => 'Instansi', 'letter_date' => now()->toDateString(),
-            ])->assertCreated()->assertJsonPath('letter.number', $number);
+            ])->assertCreated()->assertJsonPath('letter.status', 'Konsep')->assertJsonPath('letter.official_number', null);
         }
 
         $this->getJson('/api/mobile/numbering?unit_code=UNIT-A')
-            ->assertOk()->assertJsonPath('numbering.next_sequence', 43);
+            ->assertOk()->assertJsonPath('numbering.next_sequence', 42);
         $this->getJson('/api/mobile/numbering?unit_code=UNIT-B')
-            ->assertOk()->assertJsonPath('numbering.next_sequence', 2);
+            ->assertOk()->assertJsonPath('numbering.next_sequence', 1);
 
         Livewire::test('number-monitor-page')->set('unitCode', 'UNIT-B')
-            ->assertSee('800/002/UNIT-B');
+            ->assertSee('800/001/UNIT-B');
         $settings = Livewire::test('settings')->set('numberMonitorUnit', 'UNIT-B');
-        $this->assertSame(2, $settings->instance()->numberMonitor()['next_sequence']);
+        $this->assertSame(1, $settings->instance()->numberMonitor()['next_sequence']);
     }
 }

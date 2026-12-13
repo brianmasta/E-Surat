@@ -37,6 +37,14 @@ Route::get('/', function () {
     return view('dashboard');
 })->middleware('auth')->name('dashboard');
 
+Route::get('/letters/{letter}/publication/{kind}', function (Letter $letter, string $kind) {
+    abort_unless(DocumentAccess::canViewLetter(auth()->user(), $letter), 403);
+    $path = $letter->publication[$kind] ?? null;
+    abort_unless($path && Storage::disk('local')->exists($path), 404);
+
+    return Storage::disk('local')->download($path);
+})->whereIn('kind', ['final_document', 'dispatch_proof'])->middleware('auth')->name('letters.publication.file');
+
 Route::get('/monitoring-nomor-surat', function () {
     abort_unless(auth()->user()?->isAdmin(), 403);
 
@@ -136,21 +144,23 @@ Route::get('/dispositions/{disposition}/scan/download', function (Disposition $d
 
 Route::get('/decision-letter-numbers/{record}/file', function (DecisionLetterNumber $record) {
     abort_unless(auth()->user()?->isAdmin(), 403);
-    abort_unless($record->file_path && Storage::disk('public')->exists($record->file_path), 404);
+    $disk = Storage::disk($record->documentDisk());
+    abort_unless($record->file_path && $disk->exists($record->file_path), 404);
 
     ActivityLog::record('sk_number.file_reviewed', 'File SK dibuka: '.$record->number, $record);
 
-    return response()->file(Storage::disk('public')->path($record->file_path));
+    return response()->file($disk->path($record->file_path));
 })->middleware('auth')->name('sk-numbering.file.review');
 
 Route::get('/decision-letter-numbers/{record}/file/download', function (DecisionLetterNumber $record) {
     abort_unless(auth()->user()?->isAdmin(), 403);
-    abort_unless($record->file_path && Storage::disk('public')->exists($record->file_path), 404);
+    $disk = Storage::disk($record->documentDisk());
+    abort_unless($record->file_path && $disk->exists($record->file_path), 404);
 
     ActivityLog::record('sk_number.file_downloaded', 'File SK didownload: '.$record->number, $record);
 
     return response()->download(
-        Storage::disk('public')->path($record->file_path),
+        $disk->path($record->file_path),
         $record->file_original_name ?: basename($record->file_path),
     );
 })->middleware('auth')->name('sk-numbering.file.download');

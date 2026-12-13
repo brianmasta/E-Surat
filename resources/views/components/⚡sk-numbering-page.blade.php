@@ -3,6 +3,8 @@
 use App\Models\ActivityLog;
 use App\Models\AppSetting;
 use App\Models\DecisionLetterNumber;
+use App\Models\Letter;
+use App\Support\DailyNumbering;
 use App\Support\TaskInbox;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\Rule;
@@ -68,9 +70,22 @@ new class extends Component
         $this->classificationCode = (string) ($settings['classification_code'] ?? 'SK');
         $this->year = (int) now()->format('Y');
         $this->includeYear = (bool) ($settings['include_year'] ?? true);
-        $this->decisionDate = now()->toDateString();
-        if ($this->initialAction === 'sk') {
-            $this->openNumberModal();
+        $this->decisionDate = DailyNumbering::applies(DailyNumbering::today()) ? DailyNumbering::today() : now()->toDateString();
+        if (in_array(request('unit'), AppSetting::letterUnitCodes(), true)) {
+            $this->unitCode = request('unit');
+        }
+        if (request('status') === 'Siap Dicatat') {
+            $this->statusFilter = 'Siap Dicatat';
+        }
+        if ($this->initialAction === 'sk' || (request()->integer('slot') && DailyNumbering::applies(request('decision_date')))) {
+            $this->openNumberModal(request()->integer('slot') ?: null);
+            if (DailyNumbering::applies(request('decision_date'))) {
+                $this->decisionDate = request('decision_date');
+                $this->year = (int) substr($this->decisionDate, 0, 4);
+                if (in_array(request('unit'), AppSetting::letterUnitCodes(), true)) {
+                    $this->unitCode = request('unit');
+                }
+            }
         }
     }
 
@@ -78,11 +93,13 @@ new class extends Component
     {
         if (in_array($property, ['unitCode', 'year', 'search', 'statusFilter'], true)) {
             $this->resetPage();
+            $this->resetPage('skConceptPage');
         }
 
-        if (in_array($property, ['includeYear', 'classificationCode'], true)) {
-            $this->saveSkNumberingSettings();
+        if (! $this->editingRecordId && DailyNumbering::settings()['starts_on'] && in_array($property, ['decisionDate', 'unitCode'], true)) {
+            $this->sequenceOverride = '';
         }
+
     }
 
     public function units(): array
@@ -95,13 +112,99 @@ new class extends Component
         return ['Dipesan', 'Dipakai', 'Batal'];
     }
 
+    public bool $showArchiveImport = false;
+
+    public string $originalNumber = '';
+
+    public string $originalDate = '';
+
+    public string $originalTitle = '';
+
+    public string $originalClassification = '';
+
+    public $originalFile;
+
+    public string $cancelReason = '';
+
+    public function cancelRecordedDecision(int $id): void
+    {
+        abort_unless(auth()->user()?->isAdmin(), 403);
+        $data = $this->validate(['cancelReason' => ['required', 'string', 'max:500']]);
+        \Illuminate\Support\Facades\DB::transaction(function () use ($id, $data) {
+            $record = DecisionLetterNumber::lockForUpdate()->findOrFail($id);
+            abort_if($record->letter_id || $record->status === 'Batal', 422);
+            $record->update(['status' => 'Batal']);
+            ActivityLog::record('sk_number.cancelled', 'SK dibatalkan: '.$record->number, $record, ['reason' => $data['cancelReason']]);
+        });
+        $this->reset('cancelReason');
+    }
+
+    public function pendingDecisions()
+    {
+        return Letter::query()->visibleTo(auth()->user())->where('publication->register', 'sk')
+            ->whereNull('publication->issued_at')->where('unit_code', $this->unitCode)->whereYear('letter_date', $this->year)
+            ->when($this->search !== '', fn ($query) => $query->where(fn ($text) => $text
+                ->where('subject', 'like', '%'.$this->search.'%')->orWhere('number', 'like', '%'.$this->search.'%')))
+            ->when($this->statusFilter !== 'Semua', fn ($query) => $query->where('status', $this->statusFilter))
+            ->latest('letter_date')->latest('id')->paginate(10, pageName: 'skConceptPage');
+    }
+
+    public function importIssuedDecision(): void
+    {
+        abort_unless(auth()->user()?->isAdmin(), 403);
+        $data = $this->validate([
+            'unitCode' => ['required', Rule::in(AppSetting::letterUnitCodes())],
+            'originalNumber' => ['required', 'string', 'max:100', 'unique:decision_letter_numbers,number'],
+            'originalDate' => ['required', 'date_format:Y-m-d', 'before_or_equal:'.DailyNumbering::today()],
+            'originalTitle' => ['required', 'string', 'max:255'],
+            'originalClassification' => ['required', 'exists:archive_classifications,code'],
+            'originalFile' => ['required', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:5120'],
+        ]);
+        $file = null;
+        try {
+            \Illuminate\Support\Facades\DB::transaction(function () use ($data, &$file) {
+                $year = (int) substr($data['originalDate'], 0, 4);
+                $sequence = (int) DecisionLetterNumber::where('unit_code', $data['unitCode'])->where('year', $year)
+                    ->where('numbering_month', 0)->max('sequence') + 1;
+                $file = $data['originalFile']->store('file-sk-arsip', 'local');
+                if (! $file) {
+                    throw \Illuminate\Validation\ValidationException::withMessages(['originalFile' => 'Berkas gagal disimpan.']);
+                }
+                $record = DecisionLetterNumber::create([
+                    'unit_code' => $data['unitCode'], 'number' => trim($data['originalNumber']), 'sequence' => $sequence,
+                    'year' => $year, 'classification_code' => $data['originalClassification'], 'title' => $data['originalTitle'],
+                    'decision_date' => $data['originalDate'], 'status' => 'Dipakai', 'file_path' => $file,
+                    'file_original_name' => $data['originalFile']->getClientOriginalName(), 'file_mime_type' => $data['originalFile']->getMimeType(),
+                    'file_size' => $data['originalFile']->getSize(), 'created_by' => auth()->id(),
+                ]);
+                ActivityLog::record('sk_number.imported', 'SK terbit dicatat: '.$record->number, $record);
+            });
+        } catch (\Throwable $exception) {
+            if ($file) {
+                Storage::disk('local')->delete($file);
+            }
+            if ($exception instanceof \Illuminate\Database\UniqueConstraintViolationException) {
+                $this->addError('originalNumber', 'Nomor sudah dicatat atau register berubah. Muat ulang dan coba lagi.');
+
+                return;
+            }
+            throw $exception;
+        }
+        $this->year = (int) substr($data['originalDate'], 0, 4);
+        $this->resetPage();
+        $this->reset('showArchiveImport', 'originalNumber', 'originalDate', 'originalTitle', 'originalClassification', 'originalFile');
+        $this->dispatch('notify', message: 'SK terbit dicatat dengan nomor aslinya.');
+    }
+
     public function records()
     {
         return DecisionLetterNumber::query()
-            ->with('creator')
+            ->with('creator', 'publicationLetter')
             ->where('unit_code', $this->unitCode)
             ->where('year', $this->year)
-            ->when($this->statusFilter !== 'Semua', fn ($query) => $query->where('status', $this->statusFilter))
+            ->when($this->statusFilter !== 'Semua', fn ($query) => $query->where(fn ($status) => $status
+                ->where(fn ($legacy) => $legacy->whereNull('letter_id')->where('status', $this->statusFilter))
+                ->orWhereHas('publicationLetter', fn ($letter) => $letter->where('status', $this->statusFilter))))
             ->when($this->search !== '', function ($query) {
                 $search = '%'.$this->search.'%';
 
@@ -113,7 +216,7 @@ new class extends Component
                         ->orWhere('notes', 'like', $search);
                 });
             })
-            ->orderByDesc('sequence')
+            ->latest('decision_date')->orderByDesc('number')
             ->paginate($this->perPage);
     }
 
@@ -129,11 +232,17 @@ new class extends Component
         return ((int) DecisionLetterNumber::query()
             ->where('unit_code', $this->unitCode)
             ->where('year', $this->year)
+            ->where('numbering_month', 0)
             ->max('sequence')) + 1;
     }
 
     public function nextNumber(): string
     {
+        if ($slots = $this->dailySkSlots()) {
+            return collect($slots)->first(fn ($slot) => $slot['status'] === 'Tersedia'
+                && ($this->sequenceOverride === '' || $slot['sequence'] === (int) $this->sequenceOverride))['number'] ?? 'Jatah tidak tersedia';
+        }
+
         return $this->formatNumber($this->sequenceOverride !== '' ? (int) $this->sequenceOverride : $this->nextSequence());
     }
 
@@ -160,6 +269,7 @@ new class extends Component
         $used = DecisionLetterNumber::query()
             ->where('unit_code', $this->unitCode)
             ->where('year', $this->year)
+            ->where('numbering_month', 0)
             ->pluck('sequence')
             ->map(fn ($sequence) => (int) $sequence)
             ->unique()
@@ -213,6 +323,7 @@ new class extends Component
         abort_unless(auth()->user()?->isAdmin(), 403);
 
         $record = DecisionLetterNumber::findOrFail($recordId);
+        abort_if($record->letter_id || $record->documentDisk() === 'local', 422);
 
         $this->resetValidation();
         $this->editingRecordId = $record->id;
@@ -229,6 +340,13 @@ new class extends Component
         $this->showNumberModal = true;
     }
 
+    public function dailySkSlots(): array
+    {
+        return ! $this->editingRecordId && DailyNumbering::applies($this->decisionDate)
+            ? DailyNumbering::slots('sk', $this->decisionDate, $this->unitCode, $this->normalizedClassificationCode())
+            : [];
+    }
+
     public function saveNumber(): void
     {
         abort_unless(auth()->user()?->isAdmin(), 403);
@@ -239,7 +357,7 @@ new class extends Component
             'year' => ['required', 'integer', 'min:2000', 'max:2100'],
             'includeYear' => ['boolean'],
             'title' => ['required', 'string', 'max:255'],
-            'decisionDate' => ['nullable', 'date'],
+            'decisionDate' => [Rule::requiredIf(! $this->editingRecordId && DailyNumbering::applies(DailyNumbering::today())), 'nullable', 'date_format:Y-m-d'],
             'sequenceOverride' => ['nullable', 'integer', 'min:1'],
             'status' => ['required', Rule::in($this->statuses())],
             'notes' => ['nullable', 'string', 'max:1000'],
@@ -252,16 +370,25 @@ new class extends Component
         $editingRecord = $this->editingRecordId
             ? DecisionLetterNumber::findOrFail($this->editingRecordId)
             : null;
+        abort_if($editingRecord && ($editingRecord->letter_id || $editingRecord->documentDisk() === 'local'), 422);
         $duplicateQuery = DecisionLetterNumber::query()
             ->where('unit_code', $validated['unitCode'])
             ->where('year', $validated['year'])
             ->where('sequence', $sequence);
 
+        $daily = DailyNumbering::applies($validated['decisionDate']);
+        $issued = $editingRecord && $editingRecord->numbering_month;
+        $duplicateQuery->where('numbering_month', 0);
+
+        if ($issued && ($editingRecord->unit_code !== $validated['unitCode'] || $editingRecord->decision_date->toDateString() !== $validated['decisionDate'])) {
+            throw \Illuminate\Validation\ValidationException::withMessages(['decisionDate' => 'Tanggal dan unit nomor yang sudah dicatat tidak dapat diubah.']);
+        }
+
         if ($editingRecord) {
             $duplicateQuery->whereKeyNot($editingRecord->id);
         }
 
-        if ($duplicateQuery->exists()) {
+        if (! $daily && ! $issued && $duplicateQuery->exists()) {
             $this->addError('sequenceOverride', 'Nomor urut SK ini sudah dipakai.');
 
             return;
@@ -298,17 +425,27 @@ new class extends Component
 
         if ($editingRecord) {
             unset($data['created_by']);
+            if ($daily || $issued) {
+                unset($data['sequence'], $data['year'], $data['number']);
+            }
             $editingRecord->update($data);
             $record = $editingRecord->fresh();
             ActivityLog::record('sk_number.updated', 'Nomor SK diperbarui: '.$record->number, $record);
             $message = 'Nomor SK berhasil diperbarui.';
         } else {
-            $record = DecisionLetterNumber::create($data);
+            $record = $daily
+                ? DailyNumbering::allocate('sk', $data['decision_date'], $data['unit_code'], $data['classification_code'],
+                    $validated['sequenceOverride'] ? (int) $validated['sequenceOverride'] : null, 'sequenceOverride',
+                    fn ($slot) => DecisionLetterNumber::create(array_replace($data, [
+                        'sequence' => $slot['sequence'], 'number' => $slot['number'],
+                        'year' => (int) substr($data['decision_date'], 0, 4),
+                        'numbering_month' => (int) substr($data['decision_date'], 5, 2),
+                    ])))
+                : DecisionLetterNumber::create($data);
             ActivityLog::record('sk_number.created', 'Nomor SK dicatat: '.$record->number, $record);
             $message = 'Nomor SK berhasil dicatat.';
         }
 
-        $this->saveSkNumberingSettings();
         $this->resetForm();
         $this->editingRecordId = null;
         $this->showNumberModal = false;
@@ -321,6 +458,7 @@ new class extends Component
         abort_unless(in_array($status, $this->statuses(), true), 422);
 
         $record = DecisionLetterNumber::findOrFail($recordId);
+        abort_if($record->letter_id || $record->documentDisk() === 'local', 422);
         $record->update(['status' => $status]);
 
         ActivityLog::record('sk_number.status_updated', 'Status nomor SK '.$record->number.' menjadi '.$status.'.', $record);
@@ -329,29 +467,13 @@ new class extends Component
 
     public function deleteNumber(int $recordId): void
     {
-        abort_unless(auth()->user()?->isAdmin(), 403);
-
-        $record = DecisionLetterNumber::findOrFail($recordId);
-
-        if ($record->file_path && Storage::disk('public')->exists($record->file_path)) {
-            Storage::disk('public')->delete($record->file_path);
-        }
-
-        ActivityLog::record('sk_number.deleted', 'Nomor SK dihapus: '.$record->number, $record);
-        $record->delete();
-
-        if ($this->selectedRecordId === $recordId) {
-            $this->selectedRecordId = null;
-            $this->showDetailModal = false;
-        }
-
-        $this->dispatch('notify', message: 'Nomor SK berhasil dihapus.');
+        $this->cancelRecordedDecision($recordId);
     }
 
     public function resetForm(): void
     {
         $this->title = '';
-        $this->decisionDate = now()->toDateString();
+        $this->decisionDate = DailyNumbering::applies(DailyNumbering::today()) ? DailyNumbering::today() : now()->toDateString();
         $this->sequenceOverride = '';
         $this->status = 'Dipesan';
         $this->notes = '';
@@ -385,7 +507,6 @@ new class extends Component
         $taskCount = TaskInbox::countFor($currentUser);
         $units = $this->units();
         $records = $this->records();
-        $missingItems = $this->missingItems();
         $selectedRecord = $this->selectedRecord();
     @endphp
 
@@ -401,7 +522,6 @@ new class extends Component
 
         <nav class="mt-8 grid gap-2">
             <a data-page-link href="{{ route('dashboard') }}" class="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold text-slate-300 transition hover:bg-white/5"><x-icon name="dashboard" class="h-4 w-4" />Dasbor</a>
-            <a data-page-link href="{{ route('dashboard', ['view' => 'pelacakan']) }}" class="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold text-slate-300 transition hover:bg-white/5"><x-icon name="route" class="h-4 w-4" />Pelacakan Surat</a>
             <a data-page-link href="{{ route('dashboard', ['view' => 'tugas']) }}" class="flex items-center justify-between rounded-lg px-3 py-2 text-sm font-semibold text-slate-300 transition hover:bg-white/5">
                 <span class="inline-flex items-center gap-2"><x-icon name="task" class="h-4 w-4" />Tugas Saya</span>
                 @if ($taskCount > 0)
@@ -435,8 +555,6 @@ new class extends Component
                 <p class="mt-2 max-w-2xl text-sm text-slate-600">Catat nomor SK, lihat nomor berikutnya, dan pantau nomor urut yang kosong pada unit dan tahun terpilih.</p>
             </div>
             <div class="flex flex-col gap-2 sm:flex-row">
-                <button type="button" wire:click="openNumberModal" class="btn btn-primary inline-flex min-h-11 items-center justify-center rounded-lg bg-teal-700 px-4 text-sm font-bold text-white shadow-sm hover:bg-teal-800" wire:loading.attr="disabled" wire:target="openNumberModal"><span class="button-label" wire:loading.remove wire:target="openNumberModal"><x-icon name="plus" class="mr-2 h-4 w-4" />
-                    Tambah Nomor SK</span><span class="button-progress" wire:loading.inline-flex wire:target="openNumberModal"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Memproses…</span></span></button>
                 <form method="POST" action="{{ route('logout') }}">
                     @csrf
                     <button type="submit" class="btn btn-outline-secondary inline-flex min-h-11 items-center justify-center rounded-lg border border-slate-200 bg-white px-4 text-sm font-bold text-slate-800 shadow-sm hover:border-rose-500"><span class="button-label"><x-icon name="logout" class="mr-2 h-4 w-4" />
@@ -446,108 +564,128 @@ new class extends Component
         </header>
         @endunless
 
-        <section class="mt-6 rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
-            <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                <div>
-                    <h2 class="text-lg font-bold">Nomor Kosong</h2>
-                    <p class="mt-1 text-sm text-slate-500">Nomor urut kosong pada {{ $unitCode }} tahun {{ $year }}.</p>
+        <section class="mt-5 space-y-4 rounded-lg border border-slate-200 bg-white p-5">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+                <h2 class="text-xl font-bold">Register SK</h2>
+                <div class="flex flex-wrap gap-2">
+                    <a data-page-link href="{{ route('dashboard', ['create' => 'SK', 'unit' => $unitCode]) }}" class="btn btn-primary">Input SK</a>
+                    <button type="button" wire:click="$set('showArchiveImport', true)" class="btn btn-outline-secondary">Catat SK Terbit</button>
+                    <a data-page-link href="{{ route('dashboard', ['view' => 'monitoring', 'register' => 'sk']) }}" class="btn btn-outline-secondary">Monitoring Nomor</a>
                 </div>
-                @unless ($embedded)
-                <button type="button" wire:click="openNumberModal" class="btn btn-primary inline-flex min-h-11 items-center justify-center rounded-lg bg-teal-700 px-4 text-sm font-bold text-white hover:bg-teal-800" wire:loading.attr="disabled" wire:target="openNumberModal"><span class="button-label" wire:loading.remove wire:target="openNumberModal"><x-icon name="plus" class="mr-2 h-4 w-4" />
-                    Tambah Nomor SK</span><span class="button-progress" wire:loading.inline-flex wire:target="openNumberModal"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Memproses…</span></span></button>
-                @endunless
             </div>
-                <div class="mt-4 grid gap-2">
-                    @forelse ($missingItems as $item)
-                        <button type="button" wire:click="useSequence({{ $item['sequence'] }})" class="btn rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-left text-sm font-bold text-amber-900 hover:border-amber-500" wire:loading.attr="disabled" wire:target="useSequence({{ $item['sequence'] }})"><span class="button-label" wire:loading.remove wire:target="useSequence({{ $item['sequence'] }})"><span class="inline-flex items-center gap-2"><x-icon name="tag" class="h-4 w-4" />{{ $item['number'] }}</span></span><span class="button-progress" wire:loading.inline-flex wire:target="useSequence({{ $item['sequence'] }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Memproses…</span></span></button>
-                    @empty
-                        <p class="text-sm text-slate-500">Belum ada nomor kosong.</p>
-                    @endforelse
-                </div>
-        </section>
-
-        <section class="mt-5 overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
-            <div class="grid gap-3 border-b border-slate-200 p-5 md:grid-cols-[minmax(0,1fr)_220px]">
-                <label class="grid gap-1 text-sm font-bold text-slate-600">
-                    Cari Nomor SK
-                    <input wire:model.live.debounce.300ms="search" type="search" class="form-control min-h-11 rounded-lg border border-slate-200 px-3 text-slate-950" placeholder="Nomor, judul, atau catatan...">
+            <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                <label class="grid gap-1 text-sm font-semibold">Cari SK
+                    <input type="search" wire:model.live.debounce.300ms="search" class="form-control" placeholder="Nomor atau tentang SK">
                 </label>
-                <label class="grid gap-1 text-sm font-bold text-slate-600">
-                    Status
-                    <select wire:model.live="statusFilter" class="form-select min-h-11 rounded-lg border border-slate-200 px-3 text-slate-950">
-                        <option>Semua</option>
-                        @foreach ($this->statuses() as $statusOption)
-                            <option value="{{ $statusOption }}">{{ $statusOption }}</option>
+                <label class="grid gap-1 text-sm font-semibold">Unit
+                    <select wire:model.live="unitCode" class="form-select">
+                        @foreach ($units as $unit)
+                            <option value="{{ $unit['code'] }}">{{ $unit['name'] }}</option>
+                        @endforeach
+                    </select>
+                </label>
+                <label class="grid gap-1 text-sm font-semibold">Tahun
+                    <input type="number" min="2000" max="2100" wire:model.change="year" class="form-control">
+                </label>
+                <label class="grid gap-1 text-sm font-semibold">Status
+                    <select wire:model.live="statusFilter" class="form-select">
+                        @foreach (['Semua', 'Konsep', 'Menunggu Paraf', 'Menunggu Persetujuan', 'Menunggu Tanda Tangan', 'Revisi Konsep', 'Siap Dicatat', 'Terbit', 'Terkirim', 'Diarsipkan', 'Dipesan', 'Dipakai', 'Batal'] as $option)
+                            <option>{{ $option }}</option>
                         @endforeach
                     </select>
                 </label>
             </div>
 
-            <div class="overflow-x-auto">
-                <table class="table table-hover w-full min-w-[1040px] border-collapse text-left text-sm">
-                    <thead class="text-xs uppercase text-slate-500">
-                        <tr>
-                            <th class="border-b border-slate-200 px-5 py-3">Nomor SK</th>
-                            <th class="border-b border-slate-200 px-5 py-3">Judul</th>
-                            <th class="border-b border-slate-200 px-5 py-3">Tanggal</th>
-                            <th class="border-b border-slate-200 px-5 py-3">Pencatat</th>
-                            <th class="border-b border-slate-200 px-5 py-3">Status</th>
-                            <th class="border-b border-slate-200 px-5 py-3 text-right">Aksi</th>
-                        </tr>
-                    </thead>
+            @php($concepts = $this->pendingDecisions())
+            @if ($concepts->total())
+                <h3 class="font-bold">SK dalam Proses</h3>
+                <div class="grid gap-2">
+                    @foreach ($concepts as $letter)
+                        <article wire:key="sk-concept-{{ $letter->id }}" class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-3">
+                            <div>
+                                <p class="font-semibold">{{ $letter->subject }}</p>
+                                <p class="text-sm text-slate-600">{{ $letter->status }} · {{ $letter->number }}</p>
+                            </div>
+                            <a data-page-link href="{{ route('dashboard', ['detail' => $letter->id]) }}" class="btn btn-outline-secondary">Detail</a>
+                        </article>
+                    @endforeach
+                </div>
+                {{ $concepts->links() }}
+            @endif
+
+            <h3 class="font-bold">SK Bernomor</h3>
+            <div class="grid gap-2 md:hidden">
+                @forelse ($records as $record)
+                    <article wire:key="mobile-sk-{{ $record->id }}" class="rounded-lg border border-slate-200 p-3 text-sm">
+                        <p class="break-all font-bold">{{ $record->number }}</p>
+                        <p>{{ $record->title }}</p>
+                        <p class="text-slate-600">{{ $record->decision_date?->translatedFormat('d M Y') ?? '—' }} · {{ $record->publicationLetter?->status ?? $record->status }}</p>
+                        @if ($record->letter_id)
+                            <a data-page-link href="{{ route('dashboard', ['detail' => $record->letter_id]) }}" class="btn btn-outline-secondary mt-2">Detail</a>
+                        @else
+                            <button type="button" wire:click="openDetailModal({{ $record->id }})" class="btn btn-outline-secondary mt-2">Detail</button>
+                        @endif
+                    </article>
+                @empty
+                    <p class="text-sm text-slate-600">Belum ada SK pada filter ini.</p>
+                @endforelse
+            </div>
+            <div class="hidden overflow-x-auto md:block">
+                <table class="table table-hover text-sm">
+                    <thead><tr><th>Tanggal</th><th>Nomor SK</th><th>Tentang</th><th>Status</th><th>Detail</th></tr></thead>
                     <tbody>
                         @forelse ($records as $record)
-                            <tr>
-                                <td class="border-b border-slate-100 px-5 py-4">
-                                    <div class="font-bold">{{ $record->number }}</div>
-                                    <div class="mt-1 inline-flex items-center gap-1 text-xs text-slate-500"><x-icon name="pin" class="h-3.5 w-3.5" />Urut {{ str_pad((string) $record->sequence, 3, '0', STR_PAD_LEFT) }}</div>
-                                </td>
-                                <td class="border-b border-slate-100 px-5 py-4">
-                                    <div class="font-semibold">{{ $record->title }}</div>
-                                    @if ($record->notes)
-                                        <div class="mt-1 text-xs text-slate-500">{{ $record->notes }}</div>
+                            <tr wire:key="sk-register-{{ $record->id }}">
+                                <td>{{ $record->decision_date?->translatedFormat('d M Y') ?? '—' }}</td>
+                                <th scope="row" class="break-all">{{ $record->number }}</th>
+                                <td>{{ $record->title }}</td>
+                                <td>{{ $record->publicationLetter?->status ?? $record->status }}</td>
+                                <td>
+                                    @if ($record->letter_id)
+                                        <a data-page-link href="{{ route('dashboard', ['detail' => $record->letter_id]) }}" class="btn btn-outline-secondary">Detail</a>
+                                    @else
+                                        <button type="button" wire:click="openDetailModal({{ $record->id }})" class="btn btn-outline-secondary">Detail</button>
                                     @endif
-                                    @if ($record->file_path)
-                                        <div class="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-teal-700"><x-icon name="paperclip" class="h-3.5 w-3.5" />File SK tersedia</div>
-                                    @endif
-                                </td>
-                                <td class="border-b border-slate-100 px-5 py-4">{{ $record->decision_date?->translatedFormat('d M Y') ?: '-' }}</td>
-                                <td class="border-b border-slate-100 px-5 py-4">{{ $record->creator?->name ?: 'Sistem' }}</td>
-                                <td class="border-b border-slate-100 px-5 py-4">
-                                    <div class="flex flex-wrap items-center gap-2">
-                                        <span class="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-bold ring-1 {{ $this->statusClass($record->status) }}">
-                                            <x-icon :name="$record->status === 'Dipesan' ? 'bookmark' : ($record->status === 'Dipakai' ? 'check' : 'cancel')" class="h-3.5 w-3.5" />
-                                            {{ $record->status }}
-                                        </span>
-                                        <select wire:change="updateStatus({{ $record->id }}, $event.target.value)" class="form-select min-h-9 rounded-lg border border-slate-200 bg-white px-2 text-xs font-semibold">
-                                            @foreach ($this->statuses() as $statusOption)
-                                                <option value="{{ $statusOption }}" @selected($record->status === $statusOption)>{{ $statusOption }}</option>
-                                            @endforeach
-                                        </select>
-                                    </div>
-                                </td>
-                                <td class="border-b border-slate-100 px-5 py-4">
-                                    <div class="flex flex-wrap justify-end gap-2">
-                                        <button type="button" wire:click="openDetailModal({{ $record->id }})" class="btn btn-outline-secondary inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold hover:border-teal-600" wire:loading.attr="disabled" wire:target="openDetailModal({{ $record->id }})"><span class="button-label" wire:loading.remove wire:target="openDetailModal({{ $record->id }})"><x-icon name="eye" class="h-3.5 w-3.5" />Detail</span><span class="button-progress" wire:loading.inline-flex wire:target="openDetailModal({{ $record->id }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Memproses…</span></span></button>
-                                        <button type="button" wire:click="openEditModal({{ $record->id }})" class="btn btn-outline-secondary inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold hover:border-teal-600" wire:loading.attr="disabled" wire:target="openEditModal({{ $record->id }})"><span class="button-label" wire:loading.remove wire:target="openEditModal({{ $record->id }})"><x-icon name="edit" class="h-3.5 w-3.5" />Edit</span><span class="button-progress" wire:loading.inline-flex wire:target="openEditModal({{ $record->id }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Memproses…</span></span></button>
-                                        <button type="button" wire:click="deleteNumber({{ $record->id }})" wire:confirm="Hapus nomor SK ini?" class="btn btn-outline-danger inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-bold text-rose-700 hover:border-rose-500" wire:loading.attr="disabled" wire:target="deleteNumber({{ $record->id }})"><span class="button-label" wire:loading.remove wire:target="deleteNumber({{ $record->id }})"><x-icon name="trash" class="h-3.5 w-3.5" />Hapus</span><span class="button-progress" wire:loading.inline-flex wire:target="deleteNumber({{ $record->id }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Menghapus…</span></span></button>
-                                    </div>
                                 </td>
                             </tr>
                         @empty
-                            <tr>
-                                <td colspan="6" class="px-5 py-12 text-center text-slate-500">Belum ada nomor SK pada filter ini.</td>
-                            </tr>
+                            <tr><td colspan="5">Belum ada SK pada filter ini.</td></tr>
                         @endforelse
                     </tbody>
                 </table>
             </div>
-
-            @if ($records->hasPages())
-                <div class="border-t border-slate-200 p-5">{{ $records->links() }}</div>
-            @endif
+            {{ $records->links() }}
         </section>
 
+        @if ($showArchiveImport)
+            <div class="fixed inset-0 z-50 grid place-items-center bg-slate-950/50 p-4">
+                <form wire:submit="importIssuedDecision" class="grid max-h-[90vh] w-full max-w-xl gap-3 overflow-y-auto rounded-lg bg-white p-5">
+                    <h2 class="text-xl font-bold">Catat SK Terbit</h2>
+                    <label>Unit penerbit
+                        <select wire:model="unitCode" class="form-select">
+                            @foreach ($units as $unit)<option value="{{ $unit['code'] }}">{{ $unit['name'] }}</option>@endforeach
+                        </select>
+                    </label>
+                    <label>Tanggal SK <input type="date" wire:model="originalDate" class="form-control" required></label>
+                    <label>Nomor asli <input wire:model="originalNumber" maxlength="100" class="form-control" required></label>
+                    <label>Tentang SK <input wire:model="originalTitle" maxlength="255" class="form-control" required></label>
+                    <label>Kode klasifikasi
+                        <select wire:model="originalClassification" class="form-select" required>
+                            <option value="">Pilih kode</option>
+                            @foreach (\App\Models\ArchiveClassification::orderBy('code')->get(['code', 'name']) as $classification)
+                                <option value="{{ $classification->code }}">{{ $classification->code }} · {{ $classification->name }}</option>
+                            @endforeach
+                        </select>
+                    </label>
+                    <label>Naskah final <input type="file" accept=".pdf,.jpg,.jpeg,.png" wire:model="originalFile" class="form-control" required></label>
+                    @foreach ($errors->all() as $error)<p class="text-sm text-rose-700">{{ $error }}</p>@endforeach
+                    <div class="flex gap-2">
+                        <button type="button" wire:click="$set('showArchiveImport', false)" class="btn btn-outline-secondary">Tutup</button>
+                        <button type="submit" wire:loading.attr="disabled" class="btn btn-primary">Simpan SK Terbit</button>
+                    </div>
+                </form>
+            </div>
+        @endif
         @if ($showNumberModal)
             <div wire:click.self="$set('showNumberModal', false)" class="fixed inset-0 z-20 grid place-items-center bg-slate-950/50 p-4">
                 <form wire:submit="saveNumber" class="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-lg bg-white p-6 shadow-xl">
@@ -605,7 +743,7 @@ new class extends Component
                             </label>
                             <label class="grid gap-1 text-sm font-bold text-slate-600">
                                 Tanggal SK
-                                <input wire:model="decisionDate" type="date" class="form-control min-h-11 rounded-lg border border-slate-200 px-3 text-slate-950">
+                                <input wire:model.live="decisionDate" type="date" class="form-control min-h-11 rounded-lg border border-slate-200 px-3 text-slate-950">
                                 @error('decisionDate') <span class="text-xs text-rose-600">{{ $message }}</span> @enderror
                             </label>
                         </div>
@@ -613,7 +751,19 @@ new class extends Component
                         <div class="grid gap-4 md:grid-cols-[200px_minmax(0,1fr)]">
                             <label class="grid gap-1 text-sm font-bold text-slate-600">
                                 Nomor Urut Khusus
+                                @if ($slots = $this->dailySkSlots())
+                                    <x-daily-number-slots :slots="$slots" />
+                                    <select wire:model.live="sequenceOverride" class="form-select">
+                                        <option value="">Pilih slot pertama yang tersedia</option>
+                                        @foreach ($slots as $slot)
+                                            @if ($slot['status'] === 'Tersedia')
+                                                <option value="{{ $slot['sequence'] }}">{{ $slot['number'] }}</option>
+                                            @endif
+                                        @endforeach
+                                    </select>
+                                @else
                                 <input wire:model.live="sequenceOverride" type="number" min="1" class="form-control min-h-11 rounded-lg border border-slate-200 px-3 text-slate-950" placeholder="{{ $this->nextSequence() }}">
+                                @endif
                                 <span class="text-xs font-normal text-slate-500">Kosongkan untuk memakai nomor berikutnya.</span>
                                 @error('sequenceOverride') <span class="text-xs text-rose-600">{{ $message }}</span> @enderror
                             </label>
@@ -702,6 +852,21 @@ new class extends Component
                                 </div>
                             </div>
 
+                            <div class="space-y-2 rounded-lg border border-slate-200 p-4">
+                                <h3 class="font-bold">Riwayat SK</h3>
+                                @forelse (ActivityLog::with('user')->where('subject_type', $selectedRecord->getMorphClass())->where('subject_id', $selectedRecord->id)->latest()->limit(20)->get() as $event)
+                                    <p class="text-sm">{{ $event->created_at->translatedFormat('d M Y H:i') }} · {{ $event->user?->name ?? 'Sistem' }} · {{ $event->description }} {{ $event->properties['reason'] ?? '' }}</p>
+                                @empty
+                                    <p class="text-sm text-slate-600">Belum ada aktivitas yang tercatat.</p>
+                                @endforelse
+                            </div>
+                            @if (! $selectedRecord->letter_id && $selectedRecord->status !== 'Batal')
+                                <form wire:submit="cancelRecordedDecision({{ $selectedRecord->id }})" class="grid gap-2">
+                                    <label>Alasan pembatalan <input wire:model="cancelReason" maxlength="500" class="form-control" required></label>
+                                    @error('cancelReason') <p class="text-sm text-rose-700">{{ $message }}</p> @enderror
+                                    <button type="submit" class="btn btn-outline-danger" wire:loading.attr="disabled">Batalkan SK</button>
+                                </form>
+                            @endif
                             @if ($selectedRecord->notes)
                                 <div class="rounded-lg border border-slate-200 bg-slate-50 p-4">
                                     <div class="text-xs font-bold uppercase text-slate-500">Catatan</div>
@@ -723,8 +888,6 @@ new class extends Component
                             </div>
 
                             <div class="flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-4">
-                                <button type="button" wire:click="openEditModal({{ $selectedRecord->id }})" class="btn btn-outline-secondary inline-flex min-h-11 items-center gap-2 rounded-lg border border-slate-200 px-4 text-sm font-bold" wire:loading.attr="disabled" wire:target="openEditModal({{ $selectedRecord->id }})"><span class="button-label" wire:loading.remove wire:target="openEditModal({{ $selectedRecord->id }})"><x-icon name="edit" class="h-4 w-4" />Edit</span><span class="button-progress" wire:loading.inline-flex wire:target="openEditModal({{ $selectedRecord->id }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Memproses…</span></span></button>
-                                <button type="button" wire:click="deleteNumber({{ $selectedRecord->id }})" wire:confirm="Hapus nomor SK ini?" class="btn btn-outline-danger inline-flex min-h-11 items-center gap-2 rounded-lg border border-rose-200 px-4 text-sm font-bold text-rose-700" wire:loading.attr="disabled" wire:target="deleteNumber({{ $selectedRecord->id }})"><span class="button-label" wire:loading.remove wire:target="deleteNumber({{ $selectedRecord->id }})"><x-icon name="trash" class="h-4 w-4" />Hapus</span><span class="button-progress" wire:loading.inline-flex wire:target="deleteNumber({{ $selectedRecord->id }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Menghapus…</span></span></button>
                                 <button type="button" wire:click="$set('showDetailModal', false)" class="btn btn-primary min-h-11 rounded-lg bg-teal-700 px-4 text-sm font-bold text-white" wire:loading.attr="disabled" wire:target="$set('showDetailModal', false)"><span class="button-label" wire:loading.remove wire:target="$set('showDetailModal', false)">Tutup</span><span class="button-progress" wire:loading.inline-flex wire:target="$set('showDetailModal', false)"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Memproses…</span></span></button>
                             </div>
                         </div>

@@ -7,6 +7,7 @@ use App\Models\ActivityLog;
 use App\Models\Letter;
 use App\Models\LetterApproval;
 use App\Support\MobileApiFormatter;
+use App\Support\LetterPublication;
 use Illuminate\Http\Request;
 
 class ApprovalController extends Controller
@@ -15,13 +16,20 @@ class ApprovalController extends Controller
     {
         abort_unless($request->user()?->isAdmin(), 403);
         abort_unless($letter->type === 'Keluar', 403);
+        abort_if($letter->usesPublicationWorkflow() && ! $letter->canEditContent(), 422, 'Surat sudah masuk alur penerbitan.');
+        if ($letter->usesPublicationWorkflow() && ! $letter->classification_code) {
+            throw \Illuminate\Validation\ValidationException::withMessages(['classification_code' => 'Isi kode klasifikasi arsip sebelum mengajukan pemeriksaan.']);
+        }
 
         if ($letter->approvals()->count() === 0) {
-            foreach ($this->approvalSteps() as $step) {
+            foreach ($this->approvalSteps($letter) as $step) {
                 $letter->approvals()->create($step);
             }
         }
 
+        if ($letter->usesPublicationWorkflow() && $letter->status === 'Revisi Konsep') {
+            $letter->approvals()->update(['status' => 'Menunggu', 'actor_name' => null, 'actor_role' => null, 'note' => null, 'acted_at' => null]);
+        }
         $letter->update(['status' => 'Menunggu Paraf']);
         ActivityLog::record('mobile.letter.signature_workflow_started', 'Alur paraf dimulai dari Android: '.$letter->number, $letter);
 
@@ -35,6 +43,19 @@ class ApprovalController extends Controller
     {
         abort_unless($this->canActOnApproval($request, $approval), 403);
         abort_unless($approval->status === 'Menunggu', 422);
+
+        if ($approval->step === LetterPublication::SIGNATURE_STEP) {
+            $request->validate(['signed_paper_confirmed' => ['required', 'accepted']]);
+        }
+
+        if ($approval->letter->usesPublicationWorkflow()) {
+            $letter = LetterPublication::review($approval, true);
+
+            return response()->json([
+                'message' => $approval->step.' berhasil diproses.',
+                'letter' => MobileApiFormatter::letter($letter->load(['classification', 'attachments', 'approvals', 'dispositions']), true),
+            ]);
+        }
 
         $user = $request->user();
         $approval->update([
@@ -63,6 +84,15 @@ class ApprovalController extends Controller
             'note' => ['required', 'string', 'max:1000'],
         ]);
 
+        if ($approval->letter->usesPublicationWorkflow()) {
+            $letter = LetterPublication::review($approval, false, $validated['note']);
+
+            return response()->json([
+                'message' => 'Konsep surat dikembalikan untuk revisi.',
+                'letter' => MobileApiFormatter::letter($letter->load(['classification', 'attachments', 'approvals', 'dispositions']), true),
+            ]);
+        }
+
         $user = $request->user();
         $approval->update([
             'status' => 'Ditolak',
@@ -83,12 +113,12 @@ class ApprovalController extends Controller
         ]);
     }
 
-    private function approvalSteps(): array
+    private function approvalSteps(Letter $letter): array
     {
         return [
             ['step' => 'Paraf Konsep', 'target_role' => 'Kepala Bagian', 'status' => 'Menunggu', 'sort_order' => 1],
             ['step' => 'Persetujuan Pimpinan', 'target_role' => 'Pimpinan MRP', 'status' => 'Menunggu', 'sort_order' => 2],
-            ['step' => 'Tanda Tangan Elektronik', 'target_role' => 'Pimpinan MRP', 'status' => 'Menunggu', 'sort_order' => 3],
+            ['step' => $letter->usesPublicationWorkflow() ? LetterPublication::SIGNATURE_STEP : 'Tanda Tangan Elektronik', 'target_role' => 'Pimpinan MRP', 'status' => 'Menunggu', 'sort_order' => 3],
         ];
     }
 
@@ -97,8 +127,13 @@ class ApprovalController extends Controller
         $approval->loadMissing('letter.approvals');
         $user = $request->user();
 
-        if (! $user || $approval->status !== 'Menunggu') {
+        if (! $user?->is_active || $approval->status !== 'Menunggu') {
             return false;
+        }
+
+        if ($approval->letter->usesPublicationWorkflow()) {
+            return LetterPublication::canReview($user, $approval, $approval->letter)
+                && $approval->letter->status === (LetterPublication::REVIEW_STAGES[$approval->step] ?? null);
         }
 
         $previousPending = $approval->letter
@@ -111,8 +146,10 @@ class ApprovalController extends Controller
         }
 
         return match ($approval->step) {
-            'Paraf Konsep' => $user->isAdmin() || $user->isDepartmentHead(),
-            'Persetujuan Pimpinan', 'Tanda Tangan Elektronik' => $user->isAdmin() || $user->isLeader(),
+            'Paraf Konsep' => $user->isDepartmentHead() || (! $approval->letter->usesPublicationWorkflow() && $user->isAdmin()),
+            LetterPublication::SIGNATURE_STEP => $user->isLeader(),
+            'Persetujuan Pimpinan' => $approval->letter->usesPublicationWorkflow() ? $user->isLeader() : ($user->isAdmin() || $user->isLeader()),
+            'Tanda Tangan Elektronik' => $user->isAdmin() || $user->isLeader(),
             default => false,
         };
     }

@@ -35,6 +35,12 @@ new class extends Component
 
     public function mount(): void
     {
+        if ($letterId = request()->integer('letter')) {
+            $this->selectLetter($letterId);
+
+            return;
+        }
+
         $this->selectedLetterId = Letter::visibleTo(auth()->user())->latest('letter_date')->latest()->value('id');
     }
 
@@ -104,6 +110,12 @@ new class extends Component
             'Menunggu Persetujuan',
             'Menunggu Tanda Tangan',
             'Revisi Konsep',
+            'Konsep',
+            'Siap Dicatat',
+            'Terbit',
+            'Terkirim',
+            'Diarsipkan',
+            'Batal',
             'Selesai',
         ];
     }
@@ -114,9 +126,11 @@ new class extends Component
             return [];
         }
 
-        $steps = $letter->type === 'Keluar'
+        $steps = $letter->usesPublicationWorkflow()
+            ? ['Konsep', 'Menunggu Paraf', 'Menunggu Persetujuan', 'Menunggu Tanda Tangan', 'Siap Dicatat', 'Terbit', 'Terkirim', 'Diarsipkan']
+            : ($letter->type === 'Keluar'
             ? ['Dicatat', 'Menunggu Paraf', 'Menunggu Persetujuan', 'Menunggu Tanda Tangan', 'Selesai']
-            : ['Dicatat', 'Menunggu Disposisi', 'Disposisi Pimpinan', 'Diproses', 'Selesai'];
+            : ['Dicatat', 'Menunggu Disposisi', 'Disposisi Pimpinan', 'Diproses', 'Selesai']);
         $currentIndex = match ($letter->status) {
             'Baru' => 1,
             'Disposisi Pimpinan', 'Disposisi' => 2,
@@ -125,6 +139,10 @@ new class extends Component
             'Menunggu Persetujuan' => 2,
             'Menunggu Tanda Tangan' => 3,
             'Selesai', 'Disetujui', 'Ditandatangani' => 4,
+            'Siap Dicatat' => 4,
+            'Terbit', 'Batal' => 5,
+            'Terkirim' => 6,
+            'Diarsipkan' => 7,
             default => 0,
         };
 
@@ -161,9 +179,19 @@ new class extends Component
             'note' => $note,
         ];
 
-        if ($label === 'Dicatat') {
+        if (in_array($label, ['Dicatat', 'Konsep'], true)) {
             return $fromLog($history->first(fn (ActivityLog $log) => str_contains($log->action, 'letter.created')))
                 ?: $fallback(null, $letter->created_at, 'Surat dicatat dalam sistem.');
+        }
+
+        $publicationAction = match ($label) {
+            'Terbit' => 'letter.official_number_issued',
+            'Terkirim' => 'letter.dispatched',
+            'Diarsipkan' => 'letter.archived',
+            default => null,
+        };
+        if ($publicationAction) {
+            return $fromLog($history->firstWhere('action', $publicationAction)) ?? $fallback(null, null);
         }
 
         if ($label === 'Menunggu Disposisi') {
@@ -203,7 +231,8 @@ new class extends Component
         $approval = $letter->approvals->first(fn (LetterApproval $approval) => $approval->step === match ($label) {
             'Menunggu Paraf' => 'Paraf Konsep',
             'Menunggu Persetujuan' => 'Persetujuan Pimpinan',
-            'Menunggu Tanda Tangan' => 'Tanda Tangan Elektronik',
+            'Menunggu Tanda Tangan', 'Siap Dicatat' => $letter->usesPublicationWorkflow()
+                ? \App\Support\LetterPublication::SIGNATURE_STEP : 'Tanda Tangan Elektronik',
             default => '',
         });
 
@@ -289,7 +318,6 @@ new class extends Component
 
         <nav class="mt-8 grid gap-2">
             <a data-page-link href="{{ route('dashboard') }}" class="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold text-slate-300 transition hover:bg-white/5"><x-icon name="dashboard" class="h-4 w-4" />Dasbor</a>
-            <a data-page-link href="{{ route('dashboard', ['view' => 'pelacakan']) }}" class="inline-flex items-center gap-2 rounded-lg bg-white/10 px-3 py-2 text-sm font-semibold text-white"><x-icon name="route" class="h-4 w-4" />Pelacakan Surat</a>
             <a data-page-link href="{{ route('dashboard', ['view' => 'tugas']) }}" class="flex items-center justify-between rounded-lg px-3 py-2 text-sm font-semibold text-slate-300 transition hover:bg-white/5">
                 <span class="inline-flex items-center gap-2"><x-icon name="task" class="h-4 w-4" />Tugas Saya</span>
                 @if ($taskCount > 0)

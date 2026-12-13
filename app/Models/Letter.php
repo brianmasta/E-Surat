@@ -16,6 +16,7 @@ class Letter extends Model
         'classification_code',
         'agenda_number',
         'number',
+        'publication',
         'subject',
         'outgoing_body',
         'signer_name',
@@ -40,7 +41,29 @@ class Letter extends Model
         'received_date' => 'date',
         'due_date' => 'date',
         'retention_until' => 'date',
+        'publication' => 'array',
     ];
+
+    public function usesPublicationWorkflow(): bool
+    {
+        return $this->publication !== null;
+    }
+
+    public function isDecision(): bool
+    {
+        return ($this->publication['register'] ?? null) === 'sk';
+    }
+
+    public function canEditContent(): bool
+    {
+        return ! $this->usesPublicationWorkflow() || in_array($this->status, ['Konsep', 'Revisi Konsep'], true);
+    }
+
+    public function scopeOfficialNumbers(Builder $query): Builder
+    {
+        return $query->where(fn (Builder $letters) => $letters
+            ->whereNull('publication')->orWhereNotNull('publication->issued_at'));
+    }
 
     public function dispositions(): HasMany
     {
@@ -151,8 +174,12 @@ class Letter extends Model
         }
 
         if ($user->isDepartmentHead()) {
-            return $query->whereHas('dispositions', fn (Builder $dispositions) => $dispositions
-                ->where(fn (Builder $assigned) => $assigned->where('recipient_name', $user->name)->orWhere('sender_name', $user->name)));
+            return $query->where(fn (Builder $letters) => $letters
+                ->whereHas('dispositions', fn (Builder $dispositions) => $dispositions
+                    ->where(fn (Builder $assigned) => $assigned->where('recipient_name', $user->name)->orWhere('sender_name', $user->name)))
+                ->orWhere(fn (Builder $review) => $review->whereNotNull('publication')
+                    ->where('status', 'Menunggu Paraf')
+                    ->whereHas('approvals', fn (Builder $approval) => $approval->where('target_role', $user->role)->where('status', 'Menunggu'))));
         }
 
         return $query->whereRaw('1 = 0');

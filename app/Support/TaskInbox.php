@@ -61,8 +61,24 @@ class TaskInbox
     {
         return LetterApproval::query()
             ->with('letter.classification')
-            ->where('target_role', $user->role)
+            ->when(! $user->isSuperadmin(), fn ($query) => $query->where('target_role', $user->role))
             ->where('status', 'Menunggu')
+            ->whereHas('letter', function ($letters) use ($user) {
+                $letters->where(function ($eligible) {
+                    $eligible->whereNull('publication');
+                    foreach (LetterPublication::REVIEW_STAGES as $step => $stage) {
+                        $eligible->orWhere(fn ($current) => $current->where('letters.status', $stage)
+                            ->where('letter_approvals.step', $step));
+                    }
+                });
+                if (! $user->isSuperadmin()) {
+                    $letters->where(fn ($eligible) => $eligible
+                        ->where('letter_approvals.step', '<>', LetterPublication::SIGNATURE_STEP)
+                        ->orWhereNull('publication->register')
+                        ->orWhere('publication->register', '<>', 'sk')
+                        ->orWhere('publication->signer_id', $user->id));
+                }
+            })
             ->orderBy('sort_order')
             ->latest()
             ->limit(20)

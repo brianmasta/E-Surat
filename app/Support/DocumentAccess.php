@@ -11,7 +11,7 @@ class DocumentAccess
 {
     public static function canViewLetter(?User $user, Letter $letter): bool
     {
-        if (! $user) {
+        if (! $user?->is_active) {
             return false;
         }
 
@@ -20,6 +20,10 @@ class DocumentAccess
         }
 
         if ($user->isDepartmentHead()) {
+            if ($letter->usesPublicationWorkflow()) {
+                return Letter::visibleTo($user)->whereKey($letter->id)->exists();
+            }
+
             return $letter->dispositions()
                 ->where(function ($query) use ($user) {
                     $query

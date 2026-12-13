@@ -34,6 +34,10 @@ Route::prefix('mobile')->name('api.mobile.')->group(function () {
         Route::patch('/letters/{letter}/status', [LetterController::class, 'updateStatus'])->name('letters.status');
         Route::post('/letters/{letter}/document', [LetterController::class, 'uploadDocument'])->name('letters.document.upload');
         Route::get('/letters/{letter}/document', [DocumentController::class, 'letter'])->name('letters.document');
+        Route::post('/letters/{letter}/publication/{action}', [LetterController::class, 'publication'])
+            ->whereIn('action', ['issue', 'dispatch', 'archive', 'cancel'])->name('letters.publication');
+        Route::get('/letters/{letter}/publication/{kind}', [LetterController::class, 'publicationFile'])
+            ->whereIn('kind', ['final_document', 'dispatch_proof'])->name('letters.publication.file');
 
         Route::get('/attachments/{attachment}/document', [DocumentController::class, 'attachment'])->name('attachments.document');
 

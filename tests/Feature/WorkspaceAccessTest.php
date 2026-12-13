@@ -13,6 +13,19 @@ class WorkspaceAccessTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_regular_admin_cannot_grant_or_edit_superadmin_access(): void
+    {
+        $admin = User::where('role', 'Admin Sekretariat')->firstOrFail();
+        $superadmin = User::factory()->create(['role' => User::SUPERADMIN_ROLE, 'is_active' => true]);
+        $this->actingAs($admin);
+
+        Livewire::test('settings')->set('userRole', User::SUPERADMIN_ROLE)->call('saveUser')->assertForbidden();
+        Livewire::test('settings')->call('editUser', $superadmin->id)->assertForbidden();
+        Livewire::test('settings')->set('editingUserId', $superadmin->id)->call('saveUser')->assertForbidden();
+        Livewire::test('settings')->call('toggleUser', $superadmin->id)->assertForbidden();
+        Livewire::test('settings')->call('deleteUser', $superadmin->id)->assertForbidden();
+    }
+
     protected bool $seed = true;
 
     public function test_admin_opens_all_features_inside_one_workspace(): void
@@ -85,8 +98,15 @@ class WorkspaceAccessTest extends TestCase
         ]);
 
         foreach (['surat', 'pelacakan'] as $page) {
-            $this->get('/?view='.$page)->assertOk()->assertSee($visible->subject)->assertDontSee($hidden->subject);
+            $this->get('/?view='.$page)->assertOk()->assertSee($visible->subject)->assertDontSee($hidden->subject)
+                ->assertDontSee('navigate(\'pelacakan\')', false);
         }
+        Livewire::test('dashboard')->call('openDetailModal', $visible->id)
+            ->assertSee('Riwayat / Pelacakan')
+            ->assertSee(route('dashboard', ['view' => 'pelacakan', 'letter' => $visible->id]));
+        $this->get('/?view=pelacakan&letter='.$visible->id)->assertOk()
+            ->assertSee('<h2 id="tracking-detail-title" class="mt-1 text-xl font-bold">'.$visible->number.'</h2>', false);
+        $this->get('/?view=pelacakan&letter='.$hidden->id)->assertNotFound();
         Livewire::test('dashboard')->call('openDetailModal', $hidden->id)->assertNotFound();
         Livewire::test('letter-tracking-page')->call('selectLetter', $hidden->id)->assertNotFound();
         $csv = $this->get(route('letters.export'))->assertOk()->streamedContent();
@@ -120,6 +140,10 @@ class WorkspaceAccessTest extends TestCase
     public function test_sidebar_actions_dispatch_to_the_current_panel_or_open_the_requested_panel(): void
     {
         $this->actingAs(User::where('role', 'Admin Sekretariat')->firstOrFail());
+        $this->get('/')->assertOk()
+            ->assertSeeInOrder(['Daftar Surat</h2>', 'Input Surat</span>'], false)
+            ->assertDontSee('Input Surat Masuk')
+            ->assertDontSee('Input Surat Keluar');
         Livewire::test('workspace')->call('createLetter', 'Masuk')
             ->assertDispatched('workspace-create-letter', type: 'Masuk');
         Livewire::test('workspace')->call('navigate', 'monitoring')->call('createLetter', 'Keluar')

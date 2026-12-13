@@ -56,7 +56,6 @@ new class extends Component
             @if ($currentUser?->isAdmin() || $currentUser?->isLeader() || $currentUser?->isPersonalSecretary())
                 <a data-page-link href="{{ route('dashboard', ['view' => 'disposisi']) }}" class="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold text-slate-300 transition hover:bg-white/5"><x-icon name="send" class="h-4 w-4" />Halaman Pimpinan</a>
             @endif
-            <a data-page-link href="{{ route('dashboard', ['view' => 'pelacakan']) }}" class="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold text-slate-300 transition hover:bg-white/5"><x-icon name="route" class="h-4 w-4" />Pelacakan Surat</a>
             @if ($currentUser?->isAdmin() || $currentUser?->isDepartmentHead())
                 <a data-page-link href="{{ route('dashboard', ['view' => 'tindak-lanjut']) }}" class="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold text-slate-300 transition hover:bg-white/5"><x-icon name="users" class="h-4 w-4" />Halaman Kepala Bagian</a>
             @endif
@@ -181,6 +180,9 @@ new class extends Component
                                     <div class="font-bold">{{ $approval->step }}</div>
                                     <div class="mt-1 text-sm text-slate-600">{{ $approval->letter?->number }} | {{ $approval->letter?->subject }}</div>
                                     <div class="mt-1 text-xs text-slate-500">Target: {{ $approval->target_role }}</div>
+                                    @if ($approval->letter?->usesPublicationWorkflow())
+                                        <a data-page-link href="{{ route('dashboard', ['detail' => $approval->letter_id]) }}" class="btn btn-outline-secondary mt-2">Buka Surat</a>
+                                    @endif
                                 </div>
                                 <span class="rounded-full bg-sky-100 px-2.5 py-1 text-xs font-bold text-sky-700 ring-1 ring-sky-200">{{ $approval->status }}</span>
                             </div>

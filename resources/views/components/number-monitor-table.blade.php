@@ -5,7 +5,40 @@
     $dateLabel = fn ($date) => $date ? \Illuminate\Support\Carbon::parse($date)->translatedFormat('d M Y') : '-';
 @endphp
 
-<div class="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+<div class="space-y-2 md:hidden">
+    @forelse ($rows as $row)
+        <details class="rounded-lg border border-slate-200 bg-white p-3 text-sm">
+            <summary class="cursor-pointer font-semibold">{{ $row['unit_name'] }} · {{ $row['year'] }}</summary>
+            <p class="mt-2 break-all text-slate-700">{{ $row['next_outgoing_number'] }}</p>
+            <p class="text-slate-600">{{ $row['used_count'] }} terpakai · {{ $row['missing_count'] }} kosong</p>
+            @if ($row['check_sequence'])
+                <p class="font-semibold">Nomor {{ $sequenceLabel($row['check_sequence']) }} {{ $row['check_is_available'] ? 'masih kosong' : 'sudah dipakai' }}</p>
+            @endif
+            <h3 class="mt-3 font-semibold">Nomor kosong</h3>
+            <ul class="grid gap-2">
+                @forelse ($row['missing_items'] as $item)
+                    <li class="break-all">
+                        {{ $item['suggested_number'] }} · {{ $dateLabel($item['recommended_date']) }}
+                        <a class="btn btn-outline-secondary" href="{{ route('dashboard', ['publication' => 'ready', 'unit' => $row['unit_code']]) }}">Siap Dicatat</a>
+                    </li>
+                @empty
+                    <li>Tidak ada nomor kosong.</li>
+                @endforelse
+            </ul>
+            <h3 class="mt-3 font-semibold">{{ $historyTitle }}</h3>
+            <ul class="grid gap-2">
+                @forelse ($row['recent_used'] as $item)
+                    <li class="break-words">{{ $item['number'] }} · {{ $dateLabel($item['letter_date']) }} · {{ $item['subject'] }}</li>
+                @empty
+                    <li>Belum ada nomor terpakai.</li>
+                @endforelse
+            </ul>
+        </details>
+    @empty
+        <p class="p-3 text-sm text-slate-600">Tidak ada unit pada filter ini.</p>
+    @endforelse
+</div>
+<div class="hidden overflow-x-auto md:block rounded-lg border border-slate-200 bg-white">
     <table class="table table-hover min-w-[760px] w-full text-left text-sm">
         <caption class="sr-only">Ringkasan monitoring nomor surat per unit. Buka detail untuk melihat nomor kosong dan histori.</caption>
         <thead>
@@ -69,7 +102,7 @@
                                                 <td class="px-4 py-3 font-semibold">{{ $item['suggested_number'] }}</td>
                                                 <td class="px-4 py-3">{{ $dateLabel($item['recommended_date']) }}</td>
                                                 <td class="px-4 py-3 text-slate-500">{{ $item['recommendation_note'] }}</td>
-                                                <td class="px-4 py-3 text-right"><a data-page-link href="{{ route('dashboard', ['create' => 'Keluar', 'unit' => $row['unit_code'], 'number' => $item['suggested_number'], 'letter_date' => $item['recommended_date']]) }}" class="btn btn-primary whitespace-nowrap px-3 py-1.5 text-xs font-semibold">Pakai</a></td>
+                                                <td class="px-4 py-3 text-right"><a data-page-link href="{{ route('dashboard', ['publication' => 'ready', 'unit' => $row['unit_code']]) }}" class="btn btn-primary whitespace-nowrap px-3 py-1.5 text-xs font-semibold">Siap Dicatat</a></td>
                                             </tr>
                                         @empty
                                             <tr><td colspan="5" class="px-4 py-6 text-center text-slate-500">Belum ada celah nomor pada rentang yang terbaca.</td></tr>

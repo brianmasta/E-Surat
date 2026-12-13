@@ -8,6 +8,7 @@ use App\Models\Letter;
 use App\Models\User;
 use App\Support\TaskInbox;
 use App\Support\LetterNumbering;
+use App\Support\DailyNumbering;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\Rule;
 use App\Livewire\Concerns\WorkspacePanel;
@@ -114,6 +115,34 @@ new class extends Component
 
     public string $classificationUsageFilter = 'Semua';
 
+    public array $dailyNumbering = [];
+
+    public function saveDailyNumbering(): void
+    {
+        abort_unless(auth()->user()?->isAdmin(), 403);
+
+        $data = $this->validate([
+            'dailyNumbering.starts_on' => ['required', 'date_format:Y-m-01'],
+            'dailyNumbering.letter' => ['required', 'string', 'max:150'],
+            'dailyNumbering.sk' => ['required', 'string', 'max:150'],
+        ])['dailyNumbering'];
+
+        $previous = DailyNumbering::settings()['starts_on'];
+        if ($data['starts_on'] !== $previous && ($data['starts_on'] < substr(DailyNumbering::today(), 0, 7).'-01'
+            || ($previous && $previous <= DailyNumbering::today()))) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'dailyNumbering.starts_on' => 'Pilih awal bulan ini atau bulan mendatang. Tanggal mulai yang sudah aktif tidak dapat diganti.',
+            ]);
+        }
+
+        foreach (['letter', 'sk'] as $register) {
+            DailyNumbering::validateFormat($data[$register], 'dailyNumbering.'.$register);
+        }
+
+        AppSetting::putValue('daily_numbering', array_replace(DailyNumbering::settings(), $data));
+        $this->dispatch('notify', message: 'Pengaturan penomoran harian disimpan.');
+    }
+
     public function mount(): void
     {
         $this->numberMonitorYear = (int) now()->format('Y');
@@ -129,6 +158,7 @@ new class extends Component
             'next_sequence' => 1,
         ]);
 
+        $this->dailyNumbering = DailyNumbering::settings();
         $this->numbering['unit_code'] = LetterNumbering::normalizeUnitCode($this->numbering['unit_code'] ?? null);
         $this->numbering['next_sequence'] = LetterNumbering::settings($this->numbering['unit_code'])['next_sequence'];
         $this->units = AppSetting::letterUnits();
@@ -878,6 +908,7 @@ new class extends Component
     {
         return collect([
             'Admin Sekretariat',
+            User::SUPERADMIN_ROLE,
             'Pimpinan MRP',
             'Sekretaris Pribadi',
             'Kepala Bagian',
@@ -885,6 +916,7 @@ new class extends Component
         ])
             ->merge(collect($this->roles)->pluck('name'))
             ->filter()
+            ->reject(fn (string $role) => $role === User::SUPERADMIN_ROLE && ! auth()->user()?->isSuperadmin())
             ->unique()
             ->values()
             ->all();
@@ -910,15 +942,24 @@ new class extends Component
 
     public function saveUser(): void
     {
+        $user = $this->editingUserId ? $this->editableUser($this->editingUserId) : null;
+        abort_if($this->userRole === User::SUPERADMIN_ROLE && ! auth()->user()?->isSuperadmin(), 403);
+
         $rules = [
             'userName' => ['required', 'string', 'max:255'],
             'userEmail' => ['required', 'email', 'max:255', Rule::unique('users', 'email')->ignore($this->editingUserId)],
-            'userRole' => ['required', 'string', 'max:100'],
+            'userRole' => ['required', 'string', 'max:100', Rule::in($this->userRoles())],
             'userPassword' => [$this->editingUserId ? 'nullable' : 'required', 'string', 'min:8', 'max:255'],
             'userIsActive' => ['boolean'],
         ];
 
         $validated = $this->validate($rules);
+        if ($user?->isSuperadmin() && $user->id === auth()->id()
+            && ($validated['userRole'] !== User::SUPERADMIN_ROLE || ! $validated['userIsActive'])) {
+            $this->addError('userRole', 'Akun Superadmin yang sedang digunakan harus tetap aktif dan mempertahankan perannya.');
+
+            return;
+        }
 
         $data = [
             'name' => $validated['userName'],
@@ -927,12 +968,12 @@ new class extends Component
             'is_active' => $validated['userIsActive'],
         ];
 
-        if ($validated['userPassword'] !== '') {
+        if (! empty($validated['userPassword'])) {
             $data['password'] = Hash::make($validated['userPassword']);
         }
 
-        $user = $this->editingUserId
-            ? tap(User::findOrFail($this->editingUserId))->update($data)
+        $user = $user
+            ? tap($user)->update($data)
             : User::create($data);
 
         ActivityLog::record(
@@ -948,7 +989,7 @@ new class extends Component
 
     public function editUser(int $userId): void
     {
-        $user = User::findOrFail($userId);
+        $user = $this->editableUser($userId);
 
         $this->editingUserId = $user->id;
         $this->userName = $user->name;
@@ -960,13 +1001,14 @@ new class extends Component
 
     public function toggleUser(int $userId): void
     {
+        $user = $this->editableUser($userId);
+
         if (auth()->id() === $userId) {
             $this->dispatch('notify', message: 'Akun yang sedang dipakai tidak bisa dinonaktifkan.', type: 'warning');
 
             return;
         }
 
-        $user = User::findOrFail($userId);
         $user->update(['is_active' => ! $user->is_active]);
 
         ActivityLog::record(
@@ -981,13 +1023,14 @@ new class extends Component
 
     public function deleteUser(int $userId): void
     {
+        $user = $this->editableUser($userId);
+
         if (auth()->id() === $userId) {
             $this->dispatch('notify', message: 'Akun yang sedang dipakai tidak bisa dihapus.', type: 'warning');
 
             return;
         }
 
-        $user = User::findOrFail($userId);
         $email = $user->email;
         $user->delete();
 
@@ -997,6 +1040,14 @@ new class extends Component
 
         ActivityLog::record('user.deleted', 'Pengguna dihapus: '.$email);
         $this->dispatch('notify', message: 'Pengguna dihapus.');
+    }
+
+    private function editableUser(int $userId): User
+    {
+        $user = User::findOrFail($userId);
+        abort_if($user->isSuperadmin() && ! auth()->user()?->isSuperadmin(), 403);
+
+        return $user;
     }
 
     public function resetUserForm(): void
@@ -1131,7 +1182,7 @@ new class extends Component
     {
         $nextSequence = LetterNumbering::settings($this->numberMonitorUnit)['next_sequence'];
         $used = Letter::query()
-            ->where('type', 'Keluar')
+            ->where('type', 'Keluar')->officialNumbers()
             ->where('unit_code', $this->numberMonitorUnit)
             ->whereYear('letter_date', $this->numberMonitorYear)
             ->get(['id', 'number', 'subject', 'letter_date'])
@@ -1327,7 +1378,6 @@ new class extends Component
             @if ($currentUser?->isAdmin() || $currentUser?->isDepartmentHead())
                 <a data-page-link href="{{ route('dashboard', ['view' => 'tindak-lanjut']) }}" class="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold text-slate-300 transition hover:bg-white/5"><x-icon name="users" class="h-4 w-4" />Halaman Kepala Bagian</a>
             @endif
-            <a data-page-link href="{{ route('dashboard', ['view' => 'pelacakan']) }}" class="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold text-slate-300 transition hover:bg-white/5"><x-icon name="route" class="h-4 w-4" />Pelacakan Surat</a>
 
             @if ($currentUser?->isAdmin() || $currentUser?->isLeader())
                 <a data-page-link href="{{ route('dashboard') }}" class="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-semibold text-slate-300 transition hover:bg-white/5"><x-icon name="send" class="h-4 w-4" />Disposisi</a>
@@ -1445,6 +1495,33 @@ new class extends Component
                 @endif
 
                 @if ($activeSettingsTab === 'nomor')
+                <form wire:submit="saveDailyNumbering" class="space-y-4 rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
+                    <h2 class="text-lg font-bold">Penomoran Dua Slot per Tanggal</h2>
+                    <p class="text-sm text-slate-600">Urutan berlanjut antarbulan dan kembali ke 001 setiap 1 Januari.</p>
+                    @if (isset($dailyNumbering['annual_from_year']))
+                        <p class="text-sm text-slate-600">Urutan tahunan berlaku mulai 1 Januari {{ $dailyNumbering['annual_from_year'] }}. Nomor sebelumnya mengikuti aturan saat dicatat.</p>
+                    @endif
+                    <label class="grid gap-1 text-sm font-semibold">
+                        Tanggal mulai
+                        <input type="date" wire:model="dailyNumbering.starts_on" class="form-control">
+                        <span class="font-normal text-slate-600">Pilih tanggal 1 pada bulan mulai.</span>
+                    </label>
+                    @error('dailyNumbering.starts_on') <p class="text-sm text-rose-700">{{ $message }}</p> @enderror
+                    <p class="text-sm text-slate-600">Komponen format: {urut}, {kode_unit}, {tahun}, {bulan} atau {bulan_romawi}, dan {kode_klasifikasi} (opsional).</p>
+                    @foreach (['letter' => 'Surat Keluar', 'sk' => 'SK'] as $register => $label)
+                        <label class="grid gap-1 text-sm font-semibold">
+                            Format {{ $label }}
+                            <input type="text" wire:model.live.debounce.300ms="dailyNumbering.{{ $register }}" class="form-control" maxlength="150">
+                        </label>
+                        @error('dailyNumbering.'.$register) <p class="text-sm text-rose-700">{{ $message }}</p> @enderror
+                        <p class="break-all text-sm text-slate-600" aria-live="polite">
+                            Pratinjau untuk tanggal {{ now()->startOfYear()->addDays(9)->format('d/m/Y') }}
+                            <strong>{{ DailyNumbering::format($dailyNumbering[$register] ?? '', now()->startOfYear()->addDays(9)->toDateString(), AppSetting::defaultLetterUnitCode(), $register === 'sk' ? 'SK' : '800', 19) }}</strong>
+                        </p>
+                    @endforeach
+                    <button type="submit" class="btn btn-primary" wire:loading.attr="disabled" wire:target="saveDailyNumbering">Simpan Penomoran Harian</button>
+                </form>
+
                 <form wire:submit="saveNumbering" class="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
                     <div class="flex flex-col gap-4 border-b border-slate-200 pb-4 lg:flex-row lg:items-start lg:justify-between">
                         <div>
@@ -1927,9 +2004,11 @@ new class extends Component
                                         </td>
                                         <td class="border-b border-slate-100 px-4 py-3">
                                             <div class="flex flex-wrap gap-2">
+                                                @if (! $user->isSuperadmin() || auth()->user()?->isSuperadmin())
                                                 <button type="button" wire:click="editUser({{ $user->id }})" class="btn btn-outline-secondary whitespace-nowrap rounded-lg border border-slate-200 px-3 py-1.5 font-bold hover:border-teal-600" wire:loading.attr="disabled" wire:target="editUser({{ $user->id }})"><span class="button-label" wire:loading.remove wire:target="editUser({{ $user->id }})">Edit</span><span class="button-progress" wire:loading.inline-flex wire:target="editUser({{ $user->id }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Memproses…</span></span></button>
                                                 <button type="button" wire:click="toggleUser({{ $user->id }})" class="btn btn-outline-secondary whitespace-nowrap rounded-lg border border-slate-200 px-3 py-1.5 font-bold hover:border-teal-600" wire:loading.attr="disabled" wire:target="toggleUser({{ $user->id }})"><span class="button-label" wire:loading.remove wire:target="toggleUser({{ $user->id }})">{{ $user->is_active ? 'Nonaktifkan' : 'Aktifkan' }}</span><span class="button-progress" wire:loading.inline-flex wire:target="toggleUser({{ $user->id }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Memproses…</span></span></button>
                                                 <button type="button" wire:click="deleteUser({{ $user->id }})" wire:confirm="Hapus pengguna ini?" class="btn btn-outline-danger whitespace-nowrap rounded-lg border border-rose-200 px-3 py-1.5 font-bold text-rose-700 hover:bg-rose-50" wire:loading.attr="disabled" wire:target="deleteUser({{ $user->id }})"><span class="button-label" wire:loading.remove wire:target="deleteUser({{ $user->id }})">Hapus</span><span class="button-progress" wire:loading.inline-flex wire:target="deleteUser({{ $user->id }})"><span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span>Menghapus…</span></span></button>
+                                                @endif
                                             </div>
                                         </td>
                                     </tr>

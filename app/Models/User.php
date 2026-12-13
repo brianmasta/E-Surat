@@ -15,6 +15,8 @@ use Laravel\Sanctum\HasApiTokens;
 #[Hidden(['password', 'remember_token'])]
 class User extends Authenticatable
 {
+    public const SUPERADMIN_ROLE = 'Superadmin';
+
     /** @use HasFactory<UserFactory> */
     use HasApiTokens, HasFactory, Notifiable;
 
@@ -34,7 +36,17 @@ class User extends Authenticatable
 
     public function isAdmin(): bool
     {
-        return $this->role === 'Admin Sekretariat';
+        return $this->role === 'Admin Sekretariat' || $this->isSuperadmin();
+    }
+
+    public function isSuperadmin(): bool
+    {
+        return $this->role === self::SUPERADMIN_ROLE;
+    }
+
+    public function canReviewAs(string $role): bool
+    {
+        return $this->is_active && ($this->isSuperadmin() || $this->role === $role);
     }
 
     public function isLeader(): bool

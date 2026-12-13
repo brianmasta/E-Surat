@@ -135,7 +135,7 @@
         </header>
 
         <section class="meta">
-            <div class="meta-row"><span>Nomor</span><span>:</span><span>{{ $letter->number }}</span></div>
+            <div class="meta-row"><span>{{ $letter->usesPublicationWorkflow() && ! isset($letter->publication['issued_at']) ? 'ID Konsep' : 'Nomor' }}</span><span>:</span><span>{{ $letter->number }}</span></div>
             <div class="meta-row"><span>Sifat</span><span>:</span><span>{{ $letter->nature }}</span></div>
             <div class="meta-row"><span>Perihal</span><span>:</span><span>{{ $letter->subject }}</span></div>
         </section>

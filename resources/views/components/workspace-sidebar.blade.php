@@ -13,11 +13,6 @@
                 <summary><x-icon name="mail" class="h-4 w-4" /><span>Persuratan</span><span class="sidebar-chevron">⌄</span></summary>
                 <div class="sidebar-group-items">
                     <x-workspace-menu-item label="Daftar Surat" icon="dashboard" action="navigate('surat')" :active="$activePage === 'surat'" />
-                    <x-workspace-menu-item label="Pelacakan Surat" icon="route" action="navigate('pelacakan')" :active="$activePage === 'pelacakan'" />
-                    @if ($user->isAdmin())
-                        <x-workspace-menu-item label="Input Surat Masuk" icon="inbox" action="createLetter('Masuk')" />
-                        <x-workspace-menu-item label="Input Surat Keluar" icon="outbox" action="createLetter('Keluar')" />
-                    @endif
                     <x-workspace-menu-item label="Export CSV" icon="download" action="exportLetters" />
                 </div>
             </details>
@@ -41,8 +36,7 @@
                     <summary><x-icon name="list-numbered" class="h-4 w-4" /><span>Penomoran Surat</span><span class="sidebar-chevron">⌄</span></summary>
                     <div class="sidebar-group-items">
                         <x-workspace-menu-item label="Monitoring Nomor" icon="list-numbered" action="navigate('monitoring')" :active="$activePage === 'monitoring'" />
-                        <x-workspace-menu-item label="Penomoran SK" icon="gavel" action="navigate('sk')" :active="$activePage === 'sk'" />
-                        <x-workspace-menu-item label="Tambah Nomor SK" icon="plus" action="createDecisionNumber" />
+                        <x-workspace-menu-item label="Register SK" icon="gavel" action="navigate('sk')" :active="$activePage === 'sk'" />
                     </div>
                 </details>
                 <details class="sidebar-group" @if ($activePage === 'pengaturan') open @endif>

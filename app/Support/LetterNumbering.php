@@ -9,23 +9,23 @@ use Illuminate\Support\Facades\DB;
 
 class LetterNumbering
 {
-    public static function nextLetterNumber(?string $unitCode = null, ?string $classificationCode = null): string
+    public static function nextLetterNumber(?string $unitCode = null, ?string $classificationCode = null, ?string $date = null, ?int $sequence = null): string
     {
         $unitCode = static::normalizeUnitCode($unitCode);
         $numbering = static::settings($unitCode);
         $separator = $numbering['separator'];
         $parts = [
             $classificationCode ?: $numbering['prefix'],
-            str_pad((string) $numbering['next_sequence'], 3, '0', STR_PAD_LEFT),
+            str_pad((string) ($sequence ?? $numbering['next_sequence']), 3, '0', STR_PAD_LEFT),
             $unitCode,
         ];
 
         if ($numbering['include_month']) {
-            $parts[] = now()->format('m');
+            $parts[] = $date ? substr($date, 5, 2) : now()->format('m');
         }
 
         if ($numbering['include_year']) {
-            $parts[] = now()->format('Y');
+            $parts[] = $date ? substr($date, 0, 4) : now()->format('Y');
         }
 
         return implode($separator, $parts);
@@ -77,9 +77,10 @@ class LetterNumbering
         $nextSequence = static::settings($unitCode)['next_sequence'];
 
         $used = Letter::query()
-            ->where('type', 'Keluar')
+            ->where('type', 'Keluar')->officialNumbers()
             ->where('unit_code', $unitCode)
             ->whereYear('letter_date', $year)
+            ->whereNotIn('number', DB::table('daily_number_slots')->where('register', 'letter')->select('number'))
             ->get(['id', 'number', 'subject', 'letter_date'])
             ->map(fn (Letter $letter) => [
                 'sequence' => static::extractSequenceFromNumber($letter->number),

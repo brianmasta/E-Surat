@@ -6,7 +6,9 @@ use App\Http\Controllers\Controller;
 use App\Models\ActivityLog;
 use App\Models\AppSetting;
 use App\Models\Letter;
+use App\Models\User;
 use App\Support\LetterNumbering;
+use App\Support\LetterPublication;
 use App\Support\MobileApiFormatter;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
@@ -59,11 +61,13 @@ class LetterController extends Controller
         abort_unless($request->user()?->isAdmin(), 403);
 
         $validated = $request->validate([
+            'register' => ['nullable', 'in:letter,sk', 'prohibited_if:type,Masuk'],
+            'decision_signer_id' => ['required_if:register,sk', 'nullable', Rule::exists('users', 'id')->where('role', 'Pimpinan MRP')->where('is_active', true)],
             'type' => ['required', 'in:Masuk,Keluar'],
             'unit_code' => ['nullable', Rule::in(AppSetting::letterUnitCodes())],
             'classification_code' => ['nullable', 'exists:archive_classifications,code'],
             'agenda_number' => ['nullable', 'string', 'max:100', 'unique:letters,agenda_number'],
-            'number' => ['nullable', 'string', 'max:100', 'unique:letters,number'],
+            'number' => ['nullable', 'string', 'max:100', ...($request->input('type') === 'Keluar' ? [] : ['unique:letters,number'])],
             'subject' => ['required', 'string', 'max:255'],
             'outgoing_input_mode' => ['nullable', 'in:template,upload'],
             'outgoing_body' => ['nullable', 'string', 'max:5000'],
@@ -87,16 +91,13 @@ class LetterController extends Controller
         ]);
 
         $unitCode = LetterNumbering::normalizeUnitCode($validated['unit_code'] ?? null);
-        $number = $validated['number'] ?? (
-            $validated['type'] === 'Keluar'
-                ? LetterNumbering::nextLetterNumber($unitCode, $validated['classification_code'] ?? null)
-                : 'SM/'.$unitCode.'/'.now()->format('YmdHis')
-        );
+        $isOutgoing = $validated['type'] === 'Keluar';
+        $number = $validated['number'] ?? 'SM/'.$unitCode.'/'.now()->format('YmdHis');
 
         $filePath = $request->file('document')?->store('dokumen-surat', 'public');
         $outgoingMode = $validated['type'] === 'Keluar' ? ($validated['outgoing_input_mode'] ?? 'template') : null;
 
-        $letter = Letter::create([
+        $data = [
             'type' => $validated['type'],
             'outgoing_input_mode' => $outgoingMode,
             'unit_code' => $unitCode,
@@ -124,11 +125,15 @@ class LetterController extends Controller
             'archive_notes' => $validated['archive_notes'] ?? null,
             'file_path' => $filePath,
             'status' => $validated['type'] === 'Masuk' ? 'Baru' : 'Selesai',
-        ]);
-
-        if ($validated['type'] === 'Keluar') {
-            LetterNumbering::advanceNextLetterSequence($number, $unitCode);
+        ];
+        $draft = $isOutgoing ? LetterPublication::draft($validated['register'] ?? 'letter') : [];
+        if (($validated['register'] ?? null) === 'sk') {
+            $draft['publication']['signer_id'] = (int) $validated['decision_signer_id'];
+            $draft['signer_name'] = User::find($validated['decision_signer_id'])?->name;
+            $draft['outgoing_input_mode'] = 'upload';
+            $draft['outgoing_body'] = null;
         }
+        $letter = Letter::create(array_replace($data, $draft));
 
         $this->storeFiles($letter, 'Lampiran', $request->file('attachments', []));
         $this->storeFiles($letter, 'Nota Dinas', $request->file('memos', []));
@@ -150,6 +155,7 @@ class LetterController extends Controller
             'status' => ['required', 'in:Baru,Disposisi Pimpinan,Disposisi,Diproses,Selesai'],
         ]);
 
+        abort_if($letter->usesPublicationWorkflow(), 422, 'Gunakan tahapan penerbitan untuk mengubah status.');
         $letter->update(['status' => $validated['status']]);
 
         if ($letter->canReceiveDisposition() && $letter->dispositions()->exists()) {
@@ -170,6 +176,7 @@ class LetterController extends Controller
 
     public function uploadDocument(Request $request, Letter $letter)
     {
+        abort_unless($letter->canEditContent(), 422, 'Isi surat terkunci selama proses penerbitan.');
         abort_unless($request->user()?->isAdmin(), 403);
 
         $validated = $request->validate([
@@ -190,6 +197,58 @@ class LetterController extends Controller
             'message' => 'Dokumen berhasil diunggah.',
             'letter' => MobileApiFormatter::letter($letter->fresh('classification')),
         ]);
+    }
+
+    public function publication(Request $request, Letter $letter, string $action)
+    {
+        abort_unless($request->user()?->isAdmin(), 403);
+
+        $letter = match ($action) {
+            'issue' => LetterPublication::issue($letter->id, $request->validate(['official_number' => ['nullable', 'string', 'max:100']])['official_number'] ?? null),
+            'dispatch' => $this->recordDispatch($request, $letter),
+            'archive' => $this->archivePublication($request, $letter),
+            'cancel' => LetterPublication::cancel($letter->id, $request->validate(['reason' => ['required', 'string', 'max:500']])['reason']),
+        };
+
+        return response()->json(['letter' => MobileApiFormatter::letter($letter->load(['classification', 'attachments', 'approvals', 'dispositions']), true)]);
+    }
+
+    private function archivePublication(Request $request, Letter $letter): Letter
+    {
+        if ($letter->isDecision() && $letter->status === 'Terbit') {
+            $data = $request->validate([
+                'location' => ['required', 'string', 'max:255'],
+                'final_document' => ['required', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:5120'],
+            ]);
+
+            return LetterPublication::archiveDecision($letter->id, $data['location'], $data['final_document']);
+        }
+
+        return LetterPublication::archive($letter->id, $request->validate(['location' => ['required', 'string', 'max:255']])['location']);
+    }
+
+    public function publicationFile(Letter $letter, string $kind)
+    {
+        abort_unless(\App\Support\DocumentAccess::canViewLetter(auth()->user(), $letter), 403);
+        $path = $letter->publication[$kind] ?? null;
+        abort_unless($path && Storage::disk('local')->exists($path), 404);
+
+        return Storage::disk('local')->download($path);
+    }
+
+    private function recordDispatch(Request $request, Letter $letter): Letter
+    {
+        $data = $request->validate([
+            'date' => ['required', 'date_format:Y-m-d'],
+            'recipient' => ['required', 'string', 'max:255'],
+            'method' => ['required', 'string', 'max:100'],
+            'final_document' => ['required', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:5120'],
+            'proof' => ['nullable', 'file', 'mimes:pdf,jpg,jpeg,png', 'max:5120'],
+        ]);
+
+        return LetterPublication::recordDispatch($letter->id, [
+            'date' => $data['date'], 'recipient' => $data['recipient'], 'method' => $data['method'],
+        ], $data['final_document'], $data['proof'] ?? null);
     }
 
     private function storeFiles(Letter $letter, string $category, array $files): void

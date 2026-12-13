@@ -43,7 +43,7 @@ class OutgoingLetterDocx
     '.self::center(self::xml($agency['unit'] ?? 'Unit Kerja'), true).'
     '.self::center(self::xml($agency['address'] ?? ''), false).'
     '.self::horizontalLine().'
-    '.self::paragraph('Nomor: '.$letter->number).'
+    '.self::paragraph(($letter->usesPublicationWorkflow() && ! isset($letter->publication['issued_at']) ? 'ID Konsep: ' : 'Nomor: ').$letter->number).'
     '.self::paragraph('Sifat: '.$letter->nature).'
     '.self::paragraph('Perihal: '.$letter->subject).'
     '.self::paragraph('Tujuan: '.$letter->external_party).'

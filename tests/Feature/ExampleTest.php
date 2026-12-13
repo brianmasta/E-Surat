@@ -270,10 +270,11 @@ class ExampleTest extends TestCase
             ->delete('/api/mobile/sk-numbers/'.$record->id)
             ->assertOk();
 
-        $this->assertDatabaseMissing('decision_letter_numbers', [
+        $this->assertDatabaseHas('decision_letter_numbers', [
             'id' => $record->id,
+            'status' => 'Batal',
         ]);
-        Storage::disk('public')->assertMissing($filePath);
+        Storage::disk('public')->assertExists($filePath);
     }
 
     public function test_my_tasks_requires_login(): void
@@ -482,7 +483,7 @@ class ExampleTest extends TestCase
         Livewire::test('dashboard')
             ->call('openLetterForm', 'Keluar')
             ->assertSet('unitCode', 'BUP')
-            ->assertSet('number', '800/001/BUP/'.now()->format('m').'/'.now()->format('Y'));
+            ->assertSet('number', '');
 
         Livewire::test('settings')
             ->call('setSettingsTab', 'unit')
@@ -510,7 +511,7 @@ class ExampleTest extends TestCase
         Livewire::test('dashboard')
             ->call('openLetterForm', 'Keluar')
             ->assertSet('unitCode', 'BAG UMUM')
-            ->assertSet('number', '800/001/BAG UMUM/'.now()->format('m').'/'.now()->format('Y'));
+            ->assertSet('number', '');
     }
 
     public function test_archive_classification_codes_can_be_managed_in_settings(): void
@@ -770,12 +771,10 @@ class ExampleTest extends TestCase
             'next_sequence' => 42,
         ]);
 
-        Livewire::test('dashboard')
-            ->call('openLetterForm', 'Keluar', 'SET-MRP')
-            ->assertSet('number', '900/042/SET-MRP/'.now()->format('m').'/'.now()->format('Y'));
+        $this->assertSame('900/042/SET-MRP/'.now()->format('m').'/'.now()->format('Y'), \App\Support\LetterNumbering::nextLetterNumber('SET-MRP'));
     }
 
-    public function test_outgoing_letter_jump_updates_next_sequence(): void
+    public function test_outgoing_draft_ignores_a_submitted_official_number(): void
     {
         $this->actingAs(User::where('role', 'Admin Sekretariat')->first());
 
@@ -797,10 +796,12 @@ class ExampleTest extends TestCase
 
         $this->assertDatabaseHas('letters', [
             'type' => 'Keluar',
-            'number' => '800/050/SET-MRP/'.now()->format('m').'/'.now()->format('Y'),
+            'subject' => 'Surat keluar dengan nomor lompat',
+            'status' => 'Konsep',
         ]);
+        $this->assertDatabaseMissing('letters', ['number' => '800/050/SET-MRP/'.now()->format('m').'/'.now()->format('Y')]);
 
-        $this->assertSame(51, AppSetting::getValue('letter_numbering')['next_sequence']);
+        $this->assertSame(19, AppSetting::getValue('letter_numbering')['next_sequence']);
     }
 
     public function test_settings_can_monitor_unused_outgoing_letter_sequences(): void
@@ -844,7 +845,7 @@ class ExampleTest extends TestCase
             ->assertSee('Tanggal Surat')
             ->assertSee('Rekomendasi tanggal lama')
             ->assertSee($letterDates[3]->translatedFormat('d M Y'))
-            ->assertSee('Pakai')
+            ->assertSee('Siap Dicatat')
             ->assertSee('002')
             ->assertSee('004')
             ->assertSee('Nomor 004')
@@ -897,7 +898,7 @@ class ExampleTest extends TestCase
             ->assertSee('004')
             ->assertSee('Nomor 004')
             ->assertSee('masih kosong')
-            ->assertSee('Pakai');
+            ->assertSee('Siap Dicatat');
     }
 
     public function test_number_monitor_page_requires_admin_role(): void
@@ -937,14 +938,13 @@ class ExampleTest extends TestCase
 
         $this->get('/?view=sk')
             ->assertOk()
-            ->assertSee('Penomoran Surat Keputusan');
+            ->assertSee('Register SK');
 
         Livewire::test('sk-numbering-page')
             ->set('unitCode', 'SET-MRP')
             ->set('year', (int) now()->format('Y'))
             ->call('openNumberModal')
             ->assertSet('showNumberModal', true)
-            ->assertSee('SK/002/SET-MRP/'.now()->format('Y'))
             ->set('sequenceOverride', '2')
             ->set('title', 'Penetapan panitia kerja')
             ->set('decisionDate', now()->toDateString())
@@ -998,7 +998,7 @@ class ExampleTest extends TestCase
             'number' => 'SK/001/SET-MRP',
             'title' => 'SK tanpa komponen tahun',
         ]);
-        $this->assertFalse(AppSetting::getValue('sk_numbering')['include_year']);
+        $this->assertTrue(AppSetting::getValue('sk_numbering')['include_year'] ?? true);
     }
 
     public function test_sk_numbering_classification_code_can_be_edited(): void
@@ -1021,7 +1021,7 @@ class ExampleTest extends TestCase
             'number' => '180.1/001/SET-MRP/'.now()->format('Y'),
             'title' => 'SK dengan kode klasifikasi khusus',
         ]);
-        $this->assertSame('180.1', AppSetting::getValue('sk_numbering')['classification_code']);
+        $this->assertSame('SK', AppSetting::getValue('sk_numbering')['classification_code'] ?? 'SK');
     }
 
     public function test_sk_numbering_page_can_detail_edit_and_delete_number(): void
@@ -1072,12 +1072,14 @@ class ExampleTest extends TestCase
         Storage::disk('public')->assertExists('file-sk/sk-uji.pdf');
 
         Livewire::test('sk-numbering-page')
-            ->call('deleteNumber', $record->id);
+            ->set('cancelReason', 'Dibatalkan oleh pejabat penerbit')
+            ->call('cancelRecordedDecision', $record->id)->assertHasNoErrors();
 
-        $this->assertDatabaseMissing('decision_letter_numbers', [
+        $this->assertDatabaseHas('decision_letter_numbers', [
             'id' => $record->id,
+            'status' => 'Batal',
         ]);
-        Storage::disk('public')->assertMissing('file-sk/sk-uji.pdf');
+        Storage::disk('public')->assertExists('file-sk/sk-uji.pdf');
     }
 
     public function test_sk_numbering_page_requires_admin_role(): void
@@ -1100,7 +1102,7 @@ class ExampleTest extends TestCase
             ->assertSee('Monitoring Nomor Surat');
     }
 
-    public function test_available_number_recommendation_can_prefill_outgoing_letter_form(): void
+    public function test_outgoing_form_uses_requested_unit_and_date_without_reserving_a_number(): void
     {
         $this->actingAs(User::where('role', 'Admin Sekretariat')->first());
 
@@ -1117,7 +1119,7 @@ class ExampleTest extends TestCase
             ->assertSet('showLetterForm', true)
             ->assertSet('type', 'Keluar')
             ->assertSet('unitCode', 'SET-MRP')
-            ->assertSet('number', $number)
+            ->assertSet('number', '')
             ->assertSet('letterDate', $oldDate);
     }
 
@@ -1128,7 +1130,7 @@ class ExampleTest extends TestCase
         Livewire::test('dashboard')
             ->call('openLetterForm', 'Keluar', 'SET-MRP')
             ->set('classificationCode', '000.1.2')
-            ->assertSet('number', '000.1.2/019/SET-MRP/'.now()->format('m').'/'.now()->format('Y'))
+            ->assertSet('number', '')
             ->set('subject', 'Surat tugas perjalanan dinas')
             ->set('externalParty', 'Bagian Umum')
             ->call('saveLetter');
@@ -1136,7 +1138,7 @@ class ExampleTest extends TestCase
         $this->assertDatabaseHas('letters', [
             'type' => 'Keluar',
             'classification_code' => '000.1.2',
-            'number' => '000.1.2/019/SET-MRP/'.now()->format('m').'/'.now()->format('Y'),
+            'status' => 'Konsep',
         ]);
     }
 

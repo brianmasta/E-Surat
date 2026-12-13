@@ -8,10 +8,12 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 class DecisionLetterNumber extends Model
 {
     protected $fillable = [
+        'letter_id',
         'unit_code',
         'classification_code',
         'sequence',
         'year',
+        'numbering_month',
         'number',
         'title',
         'decision_date',
@@ -31,5 +33,15 @@ class DecisionLetterNumber extends Model
     public function creator(): BelongsTo
     {
         return $this->belongsTo(User::class, 'created_by');
+    }
+
+    public function publicationLetter(): BelongsTo
+    {
+        return $this->belongsTo(Letter::class, 'letter_id');
+    }
+
+    public function documentDisk(): string
+    {
+        return str_starts_with($this->file_path ?? '', 'file-sk-arsip/') ? 'local' : 'public';
     }
 }

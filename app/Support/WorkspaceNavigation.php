@@ -51,7 +51,7 @@ class WorkspaceNavigation
             'disposisi' => 'Disposisi Pimpinan',
             'tindak-lanjut' => 'Tindak Lanjut Disposisi',
             'monitoring' => 'Monitoring Nomor Surat',
-            'sk' => 'Penomoran Surat Keputusan',
+            'sk' => 'Register SK',
             'pengaturan' => 'Pengaturan Aplikasi',
         ];
     }

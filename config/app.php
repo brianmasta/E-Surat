@@ -67,6 +67,8 @@ return [
 
     'timezone' => 'UTC',
 
+    'numbering_timezone' => env('NUMBERING_TIMEZONE', 'Asia/Jayapura'),
+
     /*
     |--------------------------------------------------------------------------
     | Application Locale Configuration
