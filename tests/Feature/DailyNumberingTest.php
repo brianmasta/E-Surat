@@ -280,10 +280,11 @@ class DailyNumberingTest extends TestCase
         $this->actingAs(User::factory()->create(['role' => User::SUPERADMIN_ROLE, 'is_active' => true]));
         Storage::fake('local');
         \Livewire\Livewire::withQueryParams(['create' => 'SK'])->test('dashboard')
-            ->assertSet('draftRegister', 'sk')->set('subject', 'SK panitia')
-            ->set('externalParty', 'Panitia')->set('classificationCode', '000')->call('saveLetter')->assertHasNoErrors();
+            ->assertSet('draftRegister', 'sk')->assertDontSee('Tujuan Surat')->set('subject', 'SK panitia')
+            ->set('classificationCode', '000')->call('saveLetter')->assertHasNoErrors();
         $letter = Letter::where('subject', 'SK panitia')->firstOrFail();
         $this->assertTrue($letter->isDecision());
+        $this->assertSame('', $letter->external_party);
         $this->assertDatabaseMissing('decision_letter_numbers', ['letter_id' => $letter->id]);
         $this->get('/?view=sk')->assertOk()->assertSee('SK dalam Proses')->assertSee('SK panitia');
 

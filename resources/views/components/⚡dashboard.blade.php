@@ -558,7 +558,7 @@ new class extends Component
             'outgoingBody' => ['nullable', Rule::requiredIf($this->type === 'Keluar' && $this->outgoingInputMode === 'template'), 'string', 'max:5000'],
             'signerName' => ['nullable', 'string', 'max:255'],
             'signerTitle' => ['nullable', 'string', 'max:255'],
-            'externalParty' => ['required', 'string', 'max:255'],
+            'externalParty' => [Rule::requiredIf($this->draftRegister !== 'sk'), 'nullable', 'string', 'max:255'],
             'letterDate' => ['required', 'date_format:Y-m-d'],
             'receivedDate' => ['nullable', 'required_if:type,Masuk', 'date'],
             'nature' => ['required', 'in:Biasa,Penting,Terbatas,Rahasia,Sangat Rahasia'],
@@ -612,7 +612,7 @@ new class extends Component
             'outgoing_body' => $validated['type'] === 'Keluar' && $validated['outgoingInputMode'] === 'template' ? $validated['outgoingBody'] : null,
             'signer_name' => $validated['type'] === 'Keluar' && $validated['outgoingInputMode'] === 'template' ? ($validated['signerName'] ?: null) : null,
             'signer_title' => $validated['type'] === 'Keluar' && $validated['outgoingInputMode'] === 'template' ? ($validated['signerTitle'] ?: null) : null,
-            'external_party' => $validated['externalParty'],
+            'external_party' => $this->draftRegister === 'sk' ? ($editingLetter?->external_party ?? '') : $validated['externalParty'],
             'letter_date' => $validated['letterDate'],
             'received_date' => $validated['type'] === 'Masuk' ? $validated['receivedDate'] : null,
             'nature' => $validated['nature'],
@@ -1716,10 +1716,12 @@ new class extends Component
                                     <div class="font-semibold">{{ $selectedLetter->due_date?->translatedFormat('d F Y') ?: '-' }}</div>
                                 </div>
                             @endif
+                            @unless ($selectedLetter->isDecision())
                             <div>
                                 <div class="text-xs font-bold uppercase text-slate-500">Pihak Luar</div>
                                 <div class="font-semibold">{{ $selectedLetter->external_party }}</div>
                             </div>
+                            @endunless
                             <div>
                                 <div class="text-xs font-bold uppercase text-slate-500">Dokumen Scan</div>
                                 @if ($selectedLetter->file_path)
@@ -2084,11 +2086,13 @@ new class extends Component
                             @endif
                             @error('number') <span class="text-xs text-rose-600">{{ $message }}</span> @enderror
                         </label>
+                        @unless ($draftRegister === 'sk')
                         <label class="grid gap-1 text-sm font-bold text-slate-600">
                             {{ $type === 'Keluar' ? 'Tujuan Surat' : 'Pihak Luar' }}
                             <input wire:model="externalParty" type="text" class="form-control min-h-11 rounded-lg border border-slate-200 px-3 text-slate-950" placeholder="{{ $type === 'Keluar' ? 'Nama penerima atau instansi tujuan' : 'Pengirim atau penerima' }}">
                             @error('externalParty') <span class="text-xs text-rose-600">{{ $message }}</span> @enderror
                         </label>
+                        @endunless
                         <label class="grid gap-1 text-sm font-bold text-slate-600 sm:col-span-2">
                             {{ $draftRegister === 'sk' ? 'Tentang SK' : 'Perihal' }}
                             <input wire:model="subject" type="text" class="form-control min-h-11 rounded-lg border border-slate-200 px-3 text-slate-950" placeholder="Ringkasan perihal surat">
