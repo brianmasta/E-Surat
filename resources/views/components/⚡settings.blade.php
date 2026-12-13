@@ -1962,6 +1962,9 @@ new class extends Component
                                 @endforeach
                             </select>
                             @error('userRole') <span class="text-xs text-rose-600">{{ $message }}</span> @enderror
+                            @unless (auth()->user()?->isSuperadmin())
+                                <span class="text-xs font-normal text-slate-600">Peran Superadmin hanya dapat diberikan oleh Superadmin. Untuk akun Superadmin pertama, hubungi pengelola server.</span>
+                            @endunless
                         </label>
                         <label class="grid gap-1 text-sm font-bold text-slate-600">
                             Password
